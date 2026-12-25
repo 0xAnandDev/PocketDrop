@@ -1,0 +1,11 @@
+# Private key from Chrome's "Pack extension". Never publish it.
+*.pem
+*.crx
+
+# Packaged builds
+*.zip
+
+# Personal data: resumes and backups
+*.pdf
+ResumeVault-backup-*.json
+ResumeValet-backup-*.json

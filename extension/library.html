@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Resume Valet library</title>
+  <link rel="icon" href="icons/icon48.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="library">
+  <header class="bar top">
+    <h1>Resume Valet</h1>
+    <input id="search" type="search" placeholder="Search company, role, job description, notes…" aria-label="Search resumes">
+    <button id="export" type="button">Export backup</button>
+    <button id="import" type="button">Import backup</button>
+    <input id="import-file" type="file" accept=".json,application/json" hidden>
+  </header>
+  <div class="columns">
+    <aside>
+      <section id="reminder" class="notice" hidden></section>
+      <button id="zone" class="zone small" type="button">
+        <strong>Drop resume PDFs here</strong>
+        <span>or click to choose files</span>
+      </button>
+      <input id="file" type="file" accept=".pdf,application/pdf" multiple hidden>
+      <section id="prompt" class="prompt" hidden></section>
+      <div id="filters" class="filters" role="group" aria-label="Filter resumes"></div>
+      <div id="list"></div>
+    </aside>
+    <main id="viewer"></main>
+  </div>
+  <script type="module" src="library.js"></script>
+</body>
+</html>

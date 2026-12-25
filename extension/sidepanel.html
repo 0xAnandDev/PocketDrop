@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width">
+  <title>Resume Valet</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="panel">
+  <main id="home">
+    <header class="bar">
+      <h1>Resume Valet</h1>
+      <button id="open-library" type="button">Open library</button>
+    </header>
+    <section id="access" class="notice" hidden>
+      <p><strong>Drop resumes straight into job sites</strong> Chrome will ask for access to websites. It is used only when you drag or attach a resume, or copy a job link.</p>
+      <div class="row">
+        <button id="allow" class="primary" type="button">Allow</button>
+        <button id="not-now" type="button">Not now</button>
+      </div>
+    </section>
+    <section id="reminder" class="notice" hidden></section>
+    <button id="zone" class="zone" type="button">
+      <strong>Drop resume PDFs here</strong>
+      <span>or click to choose files</span>
+    </button>
+    <input id="file" type="file" accept=".pdf,application/pdf" multiple hidden>
+    <section id="prompt" class="prompt" hidden></section>
+    <h2>Recent</h2>
+    <p class="muted hint">Drag a card onto the upload box of a job form, or press Attach.</p>
+    <div id="list"></div>
+  </main>
+  <main id="details" hidden></main>
+  <script type="module" src="sidepanel.js"></script>
+</body>
+</html>
