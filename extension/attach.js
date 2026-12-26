@@ -23,7 +23,8 @@ export function showSlots({ id, name, mode }) {
     const found = [];
     for (const el of scope.querySelectorAll("*")) {
       if (el.localName === "input" && el.type === "file") found.push(el);
-      const shadow = chrome.dom.openOrClosedShadowRoot(el);
+      // Chrome throws here for anything but HTML elements, such as SVG icons.
+      const shadow = el instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(el) : null;
       if (shadow) found.push(...fileInputs(shadow));
     }
     return found;
@@ -207,7 +208,9 @@ export function showSlots({ id, name, mode }) {
 // Runs among the page's own scripts, and must not use anything outside this function.
 // Replays a paste or a drop with the real file. The file is watched, because many pages
 // cancel every drop just to stop Chrome opening the file: only a page that actually
-// looks inside has taken it. Resolves to true if the page took the file.
+// looks inside may have taken it. Some editors look and then ignore the file, so if
+// nothing new appears on the page, the next way is tried as well.
+// Resolves to true if the page looked at the file.
 export async function replayInPage({ base64, name, point }) {
   const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
   const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
@@ -242,13 +245,26 @@ export async function replayInPage({ base64, name, point }) {
     return visible.sort((a, b) => b.at.bottom - a.at.bottom)[0]?.el;
   }
 
+  // Did the page show something new, such as a file preview, shortly after?
+  async function reacts(action, ignore) {
+    let changed = false;
+    const observer = new MutationObserver((changes) => {
+      changed ||= changes.some((change) => !ignore?.contains(change.target) &&
+        [...change.addedNodes].some((node) => node.nodeType === Node.ELEMENT_NODE));
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    const looked = await action();
+    for (let i = 0; looked && !changed && i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    observer.disconnect();
+    return { looked, done: looked && changed };
+  }
+
   function paste(el) {
-    if (!el) return false;
     el.focus();
     const state = watched();
     const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, composed: true, clipboardData: state.data });
     el.dispatchEvent(event);
-    return state.read && event.defaultPrevented;
+    return state.read;
   }
 
   async function drop() {
@@ -270,8 +286,16 @@ export async function replayInPage({ base64, name, point }) {
     return state.read;
   }
 
-  if (!point) return paste(messageBox());
-  const box = elementAt(point).closest(EDITABLE);
-  if (box && paste(box)) return true;
-  return (await drop()) || (!box && paste(messageBox()));
+  const over = point && elementAt(point).closest(EDITABLE);
+  const box = over || messageBox();
+  const ways = [];
+  if (point) ways.push(() => reacts(drop));
+  if (box) ways[over ? "unshift" : "push"](() => reacts(() => paste(box), box));
+  let looked = false;
+  for (const way of ways) {
+    const result = await way();
+    if (result.done) return true;
+    looked ||= result.looked;
+  }
+  return looked;
 }

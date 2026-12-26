@@ -59,6 +59,7 @@ async function refreshAccess() {
 }
 
 class NoAccessError extends Error {}
+class PageError extends Error {}
 
 async function startSlots(record, mode) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -68,8 +69,11 @@ async function startSlots(record, mode) {
   });
   try {
     const frames = await run(showSlots, [{ id: record.id, name: record.originalFilename, mode }]);
+    // A crash inside the page comes back as an empty result, not as an error.
+    if (!frames.find((frame) => frame.frameId === 0)?.result) throw new PageError("Resume Valet hit a problem on this page. Use Download for now, and report which site it was.");
     return { run, frames: frames.filter((frame) => frame.result) };
   } catch (error) {
+    if (error instanceof PageError) throw error;
     console.warn(error);
     if (await chrome.permissions.contains(ALL_SITES)) {
       throw new Error("Chrome doesn't let extensions add files to this page. Open the job form or chat in this tab first.");
