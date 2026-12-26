@@ -19,18 +19,10 @@ A back-pocket file wallet for Chrome. Stash any file in the side panel, then dra
 
 ## Screenshots
 
-<!--
-To add images: save them in docs/screenshots/ with the names below, then replace
-each "Coming soon" with its line. Use sample files, not your real documents or chats.
-
-![Side panel](docs/screenshots/side-panel.png)
-![Drag into a chat](docs/screenshots/drag-to-chat.gif)
-![Library](docs/screenshots/library.png)
--->
-
-| Side panel | Drag into a chat | Library and previews |
-| :---: | :---: | :---: |
-| _Coming soon_ | _Coming soon_ | _Coming soon_ |
+| First open | With saved files |
+| :---: | :---: |
+| <img src="docs/screenshots/PocketDrop_1.png" alt="Empty PocketDrop side panel with a search box, the website access notice and a drop area" width="360"> | <img src="docs/screenshots/PocketDrop_2.png" alt="PocketDrop side panel with filters and two saved files, a PNG image and a PDF" width="360"> |
+| Drop, browse or paste to add your first file | Filter, pin, attach, copy or download from each card |
 
 ## Install
 
