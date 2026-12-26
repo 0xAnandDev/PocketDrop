@@ -2,6 +2,10 @@
 
 A back-pocket file wallet for Chrome. Stash any file in the side panel, then drag or attach it to any form or chat in seconds.
 
+![Manifest V3](https://img.shields.io/badge/Manifest-V3-1f3f6b) ![Chrome 116+](https://img.shields.io/badge/Chrome-116%2B-1f3f6b) ![Zero dependencies](https://img.shields.io/badge/dependencies-0-1f3f6b)
+
+[What it does](#what-it-does) · [Screenshots](#screenshots) · [Install](#install) · [Use a file](#use-a-file) · [Tech Stack](#tech-stack) · [Privacy & Permissions](#privacy--permissions) · [Limits](#limits)
+
 ## What it does
 
 - Keeps any file type: PDF, Word, Excel, images, text, code, ZIP and more, up to 100 MB each.
@@ -13,7 +17,20 @@ A back-pocket file wallet for Chrome. Stash any file in the side panel, then dra
 - Shows which site each file was last added to.
 - Exports and imports a full backup.
 
-Files stay in your browser. The extension has no server, no tracking and no external code.
+## Screenshots
+
+<!--
+To add images: save them in docs/screenshots/ with the names below, then replace
+each "Coming soon" with its line. Use sample files, not your real documents or chats.
+
+![Side panel](docs/screenshots/side-panel.png)
+![Drag into a chat](docs/screenshots/drag-to-chat.gif)
+![Library](docs/screenshots/library.png)
+-->
+
+| Side panel | Drag into a chat | Library and previews |
+| :---: | :---: | :---: |
+| _Coming soon_ | _Coming soon_ | _Coming soon_ |
 
 ## Install
 
@@ -35,15 +52,56 @@ Keep the folder where it is, because Chrome runs the extension from it. After ch
 
 To paste a screenshot, click the panel once and press **Ctrl+V**.
 
-## Permissions
+## Tech Stack
 
-| Permission | Why |
+Plain HTML, CSS and JavaScript (ES modules). There are no dependencies, no framework, no package manager and no build step: the `extension` folder is exactly what Chrome runs.
+
+| Area | Built with |
+| --- | --- |
+| Platform | Chrome Extension Manifest V3 with a module service worker, Chrome 116 or later |
+| Interface | Side Panel API (`chrome.sidePanel`), plus a full-page library |
+| Storage | IndexedDB for files and details, `localStorage` for one display preference |
+| Adding files to pages | `chrome.scripting`, `chrome.permissions`, `chrome.runtime` messaging, `chrome.tabs`, `chrome.dom`, Shadow DOM |
+| Drag, drop and paste | HTML Drag and Drop, `DataTransfer`, Clipboard API |
+| Thumbnails | `createImageBitmap`, `OffscreenCanvas` |
+| Backups | Streams API, File System Access save dialog, SHA-256 checks with Web Crypto |
+| Keeping windows in step | `BroadcastChannel` |
+
+<details>
+<summary>Project structure</summary>
+
+```text
+extension/
+├── manifest.json     # Permissions and entry points
+├── background.js     # Opens the panel, passes files to the page
+├── attach.js         # Runs in the page: finds upload boxes, places the file
+├── db.js             # IndexedDB storage, upgrades, backup and restore
+├── types.js          # File types, badges, matching against accept="…"
+├── preview.js        # Image, PDF and text previews
+├── shared.js         # UI pieces used by both the panel and the library
+├── sidepanel.html / .js
+├── library.html / .js
+├── styles.css        # Light and dark theme, follows the system
+└── icons/
+```
+
+</details>
+
+## Privacy & Permissions
+
+Your files are stored only in your browser, on your computer. There is no server, no account, no analytics and no tracking, and the extension makes no network requests of its own. A file leaves PocketDrop only when you drop, attach, copy, download or export it. Once you add it to a website, that site's own privacy policy applies.
+
+| Permission | Why it is needed |
 | --- | --- |
 | `sidePanel` | Shows the panel that stays open beside the page |
 | `unlimitedStorage` | Stops Chrome from clearing saved files when disk space is low |
 | `activeTab` | Reaches the page where you clicked the toolbar icon |
 | `scripting` | Highlights the upload boxes and puts the file in the one you choose |
 | All websites (optional) | Works on every page without clicking the icon first, including forms embedded from another site |
+
+Chrome asks for website access only if you press **Allow access** or **Attach**. PocketDrop runs code in a page only when you drag or attach a file.
+
+Read the full [Privacy Policy](PRIVACY.md).
 
 ## Upgrading from Resume Valet
 
@@ -54,3 +112,7 @@ Saved resumes carry over. Company becomes the label. The job description, notes,
 - Chrome cannot show Word, Excel, PowerPoint or ZIP files, so those are downloaded to open them.
 - A site that creates its upload box only after opening the file window cannot be filled this way.
 - Chrome blocks extensions on its own pages and on the Chrome Web Store.
+
+## License
+
+[MIT](LICENSE) © 2026 Anand Doddi
