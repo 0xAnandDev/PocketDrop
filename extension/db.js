@@ -1,16 +1,41 @@
 // Storage layer. Everything lives in this extension's own IndexedDB.
-//   resumes: searchable details   files: the PDF blobs   meta: backup counters
+//   resumes: searchable details   files: the file contents   meta: backup counters
+import { mimeOf, formatSize } from "./types.js";
 
-// The storage name stays from version 1, when this was called ResumeVault,
-// so resumes saved back then are still found.
+// These names stay from version 1, when this was a resume tool called ResumeVault,
+// so files saved back then are still found.
 const DB_NAME = "resumevault";
-const DB_VERSION = 1;
-export const BACKUP_SCHEMA = 1;
+const DB_VERSION = 2;
+export const BACKUP_SCHEMA = 2;
 export const REMIND_EVERY = 10;
-export const STATUSES = ["Draft", "Applied", "Shortlisted", "Interview"];
-const TEXT_FIELDS = ["company", "role", "jobUrl", "notes", "jobDescription"];
-// Where the resume was last put into an upload form. Older resumes may lack these.
-const NEVER_USED = { lastUsedOn: "", lastUsedAt: 0 };
+export const MAX_FILE_BYTES = 100 * 1024 * 1024;
+export const LARGE_FILE_BYTES = 25 * 1024 * 1024;
+
+const text = (value) => (typeof value === "string" ? value : "");
+
+// Versions 1 and 2 kept resumes only, with job details. Details that no longer have
+// a field of their own move into the notes, so nothing written is lost.
+function fromResumeValet(old) {
+  const notes = [
+    text(old.jobDescription), text(old.notes),
+    old.role && `Role: ${old.role}`,
+    old.jobUrl && `Link: ${old.jobUrl}`,
+    old.status && old.status !== "Draft" && `Status: ${old.status}`,
+  ].filter(Boolean).join("\n\n");
+  return {
+    id: old.id,
+    originalFilename: old.originalFilename,
+    mime: old.mime || "application/pdf",
+    size: old.size,
+    savedAt: old.savedAt,
+    label: text(old.company),
+    notes,
+    pinned: old.starred === true,
+    thumb: "",
+    lastUsedOn: text(old.lastUsedOn),
+    lastUsedAt: old.lastUsedAt || 0,
+  };
+}
 
 let dbPromise = null;
 
@@ -18,11 +43,21 @@ function openDb() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, DB_VERSION);
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const db = request.result;
-      db.createObjectStore("resumes", { keyPath: "id" });
-      db.createObjectStore("files");
-      db.createObjectStore("meta");
+      if (event.oldVersion < 1) {
+        db.createObjectStore("resumes", { keyPath: "id" });
+        db.createObjectStore("files");
+        db.createObjectStore("meta");
+      } else if (event.oldVersion < 2) {
+        // From Resume Valet. Runs in the upgrade itself: either every record moves or none does.
+        request.transaction.objectStore("resumes").openCursor().onsuccess = ({ target }) => {
+          const cursor = target.result;
+          if (!cursor) return;
+          cursor.update(fromResumeValet(cursor.value));
+          cursor.continue();
+        };
+      }
     };
     request.onsuccess = () => {
       const db = request.result;
@@ -56,16 +91,16 @@ channel.onmessage = emit;
 function notify() { channel.postMessage("changed"); emit(); }
 export function onChange(listener) { listeners.add(listener); }
 
-// ---- Resumes ----
+// ---- Files ----
 
-const newestFirst = (a, b) => b.savedAt - a.savedAt;
+const pinnedThenNewest = (a, b) => b.pinned - a.pinned || b.savedAt - a.savedAt;
 
-export async function listResumes() {
+export async function listItems() {
   const all = await transact(["resumes"], "readonly", (tx, done) => {
     const request = tx.objectStore("resumes").getAll();
     request.onsuccess = () => done(request.result);
   });
-  return all.sort(newestFirst);
+  return all.sort(pinnedThenNewest);
 }
 
 export function getFile(id) {
@@ -75,8 +110,25 @@ export function getFile(id) {
   });
 }
 
-function looksLikePdf(bytes) {
-  return new TextDecoder("latin1").decode(bytes.subarray(0, 1024)).includes("%PDF-");
+// Drops slashes, control characters and the invisible marks that can disguise a file type.
+export function safeName(name) {
+  return name.replace(/[/\\]/g, "_").replace(/[\u0000-\u001f\u007f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim() || "file";
+}
+
+// A small picture for the card, so lists never have to load whole images.
+async function makeThumb(blob) {
+  if (!/^image\/(png|jpeg|webp|gif|avif|bmp)$/.test(blob.type)) return "";
+  try {
+    const bitmap = await createImageBitmap(blob);
+    const side = Math.min(bitmap.width, bitmap.height);
+    const canvas = new OffscreenCanvas(96, 96);
+    canvas.getContext("2d").drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, 96, 96);
+    bitmap.close();
+    const small = await canvas.convertToBlob({ type: "image/webp", quality: 0.7 });
+    return `data:image/webp;base64,${await blobToBase64(small)}`;
+  } catch {
+    return ""; // damaged or unusual image: it is still kept, just without a picture
+  }
 }
 
 // Each file gets its own transaction, so one bad file never affects the others.
@@ -85,41 +137,52 @@ export async function saveFiles(files) {
   const rejected = [];
   const now = Date.now();
   for (const [index, file] of [...files].entries()) {
+    const name = safeName(file.name);
     try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (!looksLikePdf(bytes)) {
-        rejected.push({ name: file.name, reason: "not a PDF" });
+      if (file.size > MAX_FILE_BYTES) {
+        rejected.push({ name, reason: `${formatSize(file.size)} is over the ${formatSize(MAX_FILE_BYTES)} limit` });
         continue;
       }
+      const bytes = await file.arrayBuffer();
+      if (!bytes.byteLength) {
+        rejected.push({ name, reason: "the file is empty, 0 bytes" });
+        continue;
+      }
+      const mime = mimeOf(name, file.type);
+      const blob = new Blob([bytes], { type: mime });
       const record = {
         id: crypto.randomUUID(),
-        originalFilename: file.name,
+        originalFilename: name,
+        mime,
+        size: blob.size,
         // One extra millisecond per file keeps the order stable within a single drop.
         savedAt: now + index,
-        size: bytes.length,
-        company: "", role: "", jobUrl: "", notes: "", jobDescription: "",
-        status: "Draft",
-        starred: false,
-        ...NEVER_USED,
+        label: "",
+        notes: "",
+        pinned: false,
+        thumb: await makeThumb(blob),
+        lastUsedOn: "",
+        lastUsedAt: 0,
       };
       await transact(["resumes", "files", "meta"], "readwrite", (tx) => {
         tx.objectStore("resumes").add(record);
-        tx.objectStore("files").add(new Blob([bytes], { type: "application/pdf" }), record.id);
+        tx.objectStore("files").add(blob, record.id);
         const meta = tx.objectStore("meta");
         const counter = meta.get("sinceBackup");
         counter.onsuccess = () => meta.put((counter.result || 0) + 1, "sinceBackup");
       });
       saved.push(record);
     } catch (error) {
+      console.warn(error);
       const full = error?.name === "QuotaExceededError";
-      rejected.push({ name: file.name, reason: full ? "your disk is full" : "could not be read or saved" });
+      rejected.push({ name, reason: full ? "your disk is full" : "it could not be read" });
     }
   }
   if (saved.length) notify();
   return { saved, rejected };
 }
 
-async function patchResume(id, clean) {
+async function patchItem(id, clean) {
   await transact(["resumes"], "readwrite", (tx) => {
     const store = tx.objectStore("resumes");
     const request = store.get(id);
@@ -130,20 +193,19 @@ async function patchResume(id, clean) {
   notify();
 }
 
-export const recordUse = (id, site) => patchResume(id, { lastUsedOn: site, lastUsedAt: Date.now() });
+export const recordUse = (id, site) => patchItem(id, { lastUsedOn: site, lastUsedAt: Date.now() });
 
 // Changes only the given fields, so two open windows cannot undo each other's edits.
-export async function updateResume(id, patch) {
+export async function updateItem(id, patch) {
   const clean = {};
-  for (const field of TEXT_FIELDS) {
+  for (const field of ["label", "notes"]) {
     if (field in patch) clean[field] = String(patch[field]);
   }
-  if ("starred" in patch) clean.starred = Boolean(patch.starred);
-  if (STATUSES.includes(patch.status)) clean.status = patch.status;
-  await patchResume(id, clean);
+  if ("pinned" in patch) clean.pinned = Boolean(patch.pinned);
+  await patchItem(id, clean);
 }
 
-export async function deleteResume(id) {
+export async function deleteItem(id) {
   await transact(["resumes", "files"], "readwrite", (tx) => {
     tx.objectStore("resumes").delete(id);
     tx.objectStore("files").delete(id);
@@ -165,7 +227,7 @@ export function getBackupState() {
   });
 }
 
-// "Later" hides the reminder until another 10 resumes have been saved.
+// "Later" hides the reminder until another 10 files have been saved.
 export async function snoozeReminder() {
   await transact(["meta"], "readwrite", (tx) => {
     const meta = tx.objectStore("meta");
@@ -175,7 +237,7 @@ export async function snoozeReminder() {
   notify();
 }
 
-// Subtracts what the backup covered, so a resume saved mid-export still counts.
+// Subtracts what the backup covered, so a file saved mid-export still counts.
 export async function markBackedUp(countAtStart) {
   await transact(["meta"], "readwrite", (tx) => {
     const meta = tx.objectStore("meta");
@@ -189,6 +251,8 @@ export async function markBackedUp(countAtStart) {
 }
 
 // ---- Backup and restore ----
+// A backup is JSON with one file per line. Reading it line by line keeps large
+// backups within what Chrome can hold as a single piece of text.
 
 export function blobToBase64(blob) {
   return new Promise((resolve, reject) => {
@@ -199,76 +263,128 @@ export function blobToBase64(blob) {
   });
 }
 
-function base64ToBytes(text) {
-  const binary = atob(text);
+function base64ToBytes(encoded) {
+  const binary = atob(encoded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
   return bytes;
 }
 
+async function fingerprint(bytes) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return [...hash].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export async function buildBackup() {
   const { count: countAtStart } = await getBackupState();
-  const resumes = await listResumes();
-  const head = { app: "ResumeValet", schemaVersion: BACKUP_SCHEMA, exportedAt: new Date().toISOString() };
-  const parts = [JSON.stringify(head).slice(0, -1), ',"resumes":[\n'];
+  const items = await listItems();
+  const head = { app: "PocketDrop", schemaVersion: BACKUP_SCHEMA, exportedAt: new Date().toISOString() };
+  const parts = [`${JSON.stringify(head).slice(0, -1)},"files":[\n`];
   let total = 0;
-  for (const record of resumes) {
+  for (const record of items) {
     const blob = await getFile(record.id);
     if (!blob) continue; // deleted in another window while exporting
-    const pdfBase64 = await blobToBase64(blob);
-    parts.push(total ? ",\n" : "", JSON.stringify({ ...record, pdfBase64 }));
+    const sha256 = await fingerprint(await blob.arrayBuffer());
+    const line = JSON.stringify({ ...record, sha256, base64: await blobToBase64(blob) });
+    parts.push(new Blob([total ? ",\n" : "", line])); // a Blob, so the text can leave memory
     total++;
   }
   parts.push("\n]}\n");
   return { blob: new Blob(parts, { type: "application/json" }), total, countAtStart };
 }
 
-function parseEntry(entry, position) {
-  const problem = () => new Error(`Resume ${position} in this backup is damaged. Nothing was imported.`);
-  if (!entry || typeof entry.id !== "string" || !entry.id || !Number.isFinite(entry.savedAt) ||
-      typeof entry.originalFilename !== "string" || typeof entry.pdfBase64 !== "string") throw problem();
-  let bytes;
-  try { bytes = base64ToBytes(entry.pdfBase64); } catch { throw problem(); }
-  if (!looksLikePdf(bytes) || (Number.isFinite(entry.size) && entry.size !== bytes.length)) throw problem();
-  const record = {
-    id: entry.id,
-    originalFilename: entry.originalFilename,
-    savedAt: entry.savedAt,
-    size: bytes.length,
-    status: STATUSES.includes(entry.status) ? entry.status : "Draft",
-    starred: entry.starred === true,
-    lastUsedOn: typeof entry.lastUsedOn === "string" ? entry.lastUsedOn : "",
-    lastUsedAt: Number.isFinite(entry.lastUsedAt) ? entry.lastUsedAt : 0,
-  };
-  for (const field of TEXT_FIELDS) record[field] = typeof entry[field] === "string" ? entry[field] : "";
-  return { record, blob: new Blob([bytes], { type: "application/pdf" }) };
+async function* readLines(file) {
+  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
+  let held = [];
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    const pieces = value.split("\n");
+    held.push(pieces[0]);
+    for (const piece of pieces.slice(1)) {
+      yield held.join("").trim();
+      held = [piece];
+    }
+  }
+  yield held.join("").trim();
 }
 
-// All or nothing: the whole file is checked before anything is written.
-// Resumes whose ID already exists are left exactly as they are.
+const tryParse = (json) => { try { return JSON.parse(json); } catch { return undefined; } };
+
+// Yields the details line first, then each file's entry.
+async function* readBackup(file) {
+  const lines = readLines(file);
+  const { value: first } = await lines.next();
+  const head = tryParse(`${first}]}`);
+  if (!head) {
+    // Not in our one-line-per-file layout, for example after another program re-saved it.
+    const whole = file.size < 300 * 1024 * 1024 ? tryParse(await file.text()) : undefined;
+    yield whole;
+    yield* whole?.files || whole?.resumes || [];
+    return;
+  }
+  yield head;
+  let ended = false;
+  for await (const line of lines) {
+    if (line === "]}") ended = true;
+    else if (line && line !== ",") yield tryParse(line.replace(/,$/, ""));
+  }
+  if (!ended) throw new Error("This backup is cut off at the end. Nothing was imported.");
+}
+
+async function parseEntry(entry, position) {
+  const problem = () => new Error(`File ${position} in this backup is damaged. Nothing was imported.`);
+  const encoded = entry?.base64 ?? entry?.pdfBase64;
+  if (!entry || typeof entry.id !== "string" || !entry.id || !Number.isFinite(entry.savedAt) ||
+      typeof entry.originalFilename !== "string" || typeof encoded !== "string") throw problem();
+  let bytes;
+  try { bytes = base64ToBytes(encoded); } catch { throw problem(); }
+  if (!bytes.length || (Number.isFinite(entry.size) && entry.size !== bytes.length)) throw problem();
+  if (entry.sha256 && entry.sha256 !== await fingerprint(bytes)) throw problem();
+  const from = "pdfBase64" in entry ? fromResumeValet(entry) : entry;
+  const name = safeName(entry.originalFilename);
+  const mime = mimeOf(name, text(from.mime));
+  const record = {
+    id: entry.id,
+    originalFilename: name,
+    mime,
+    size: bytes.length,
+    savedAt: entry.savedAt,
+    label: text(from.label),
+    notes: text(from.notes),
+    pinned: from.pinned === true,
+    thumb: /^data:image\/webp;base64,[A-Za-z0-9+/=]*$/.test(text(from.thumb)) ? from.thumb : "",
+    lastUsedOn: text(from.lastUsedOn),
+    lastUsedAt: Number.isFinite(from.lastUsedAt) ? from.lastUsedAt : 0,
+  };
+  return { record, blob: new Blob([bytes], { type: mime }) };
+}
+
+// All or nothing: the whole backup is checked before anything is written.
+// Files whose ID already exists are left exactly as they are.
 export async function importBackup(file) {
-  let data;
-  try { data = JSON.parse(await file.text()); }
-  catch { throw new Error("This file is not a readable Resume Valet backup."); }
-  if (!["ResumeValet", "ResumeVault"].includes(data?.app) || !Array.isArray(data.resumes)) {
-    throw new Error("This file is not a Resume Valet backup.");
+  const reading = readBackup(file);
+  const { value: head } = await reading.next();
+  if (!["PocketDrop", "ResumeValet", "ResumeVault"].includes(head?.app)) {
+    throw new Error("This file is not a PocketDrop backup.");
   }
-  if (data.schemaVersion !== BACKUP_SCHEMA) {
-    throw new Error("This backup was made by a different version of Resume Valet.");
+  if (!(head.schemaVersion <= BACKUP_SCHEMA)) {
+    throw new Error("This backup was made by a newer version of PocketDrop. Update the extension first.");
   }
-  const entries = data.resumes.map((entry, index) => parseEntry(entry, index + 1));
+  const entries = [];
+  for await (const entry of reading) entries.push(await parseEntry(entry, entries.length + 1));
   const result = await transact(["resumes", "files"], "readwrite", (tx, done) => {
-    const resumes = tx.objectStore("resumes");
+    const details = tx.objectStore("resumes");
     const files = tx.objectStore("files");
     const tally = { added: 0, skipped: 0 };
     done(tally);
-    const keys = resumes.getAllKeys();
+    const keys = details.getAllKeys();
     keys.onsuccess = () => {
       const known = new Set(keys.result);
       for (const { record, blob } of entries) {
         if (known.has(record.id)) { tally.skipped++; continue; }
         known.add(record.id);
-        resumes.add(record);
+        details.add(record);
         files.add(blob, record.id);
         tally.added++;
       }

@@ -5,7 +5,8 @@
 # Packaged builds
 *.zip
 
-# Personal data: resumes and backups
+# Personal data: files and backups
 *.pdf
 ResumeVault-backup-*.json
 ResumeValet-backup-*.json
+PocketDrop-backup-*.json

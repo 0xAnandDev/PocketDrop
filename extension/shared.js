@@ -1,11 +1,12 @@
 // UI pieces used by both the side panel and the library.
 import {
-  STATUSES, saveFiles, updateResume, deleteResume, getFile,
+  LARGE_FILE_BYTES, saveFiles, updateItem, deleteItem, getFile,
   getBackupState, snoozeReminder, buildBackup, markBackedUp,
 } from "./db.js";
+import { describe, extensionOf, formatSize } from "./types.js";
 
 // Marks a drag as one of our cards. attach.js checks for the same name.
-export const DRAG_TYPE = "application/x-resume-valet";
+export const DRAG_TYPE = "application/x-pocketdrop";
 
 // Small element builder. Text is always set as text, never as HTML.
 export function h(tag, props = {}, ...children) {
@@ -20,6 +21,26 @@ export function h(tag, props = {}, ...children) {
   el.append(...children.filter((child) => child !== null && child !== undefined && child !== false));
   return el;
 }
+
+const ICONS = {
+  copy: "M9 9h11v11H9zM5 15H4V4h11v1",
+  download: "M12 4v11m-5-5 5 5 5-5M5 20h14",
+  trash: "M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3",
+};
+export function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(svg.namespaceURI, "path");
+  path.setAttribute("d", ICONS[name]);
+  svg.append(path);
+  return svg;
+}
+
+// A button that shows only an icon, with its name for screen readers and on hover.
+export const iconButton = (name, label, props) =>
+  h("button", { type: "button", title: label, "aria-label": label, ...props, class: `icon-button ${props.class || ""}` }, icon(name));
 
 // ---- Dates ----
 
@@ -50,6 +71,21 @@ export function dayGroup(ms) {
 export function timeLine(ms) {
   return h("p", { class: "time" },
     h("span", { data: { relative: ms } }, relativeTime(ms)), " · ", exactTime(ms));
+}
+
+export const titleOf = (record) => record.label || record.originalFilename;
+
+// The small picture for images, or the type badge for everything else.
+export function badge(record) {
+  const { badge: text, group } = describe(record);
+  const tag = h("span", { class: `badge ${group.toLowerCase()}` }, text);
+  return record.thumb
+    ? h("span", { class: "thumb" }, h("img", { src: record.thumb, alt: "", draggable: false }), tag)
+    : tag;
+}
+
+export function fileLine(record) {
+  return h("p", { class: "muted filename" }, record.label && `${record.originalFilename} · `, formatSize(record.size));
 }
 
 export function lastUsed(record) {
@@ -119,27 +155,75 @@ const cleanPart = (text) => text
   .trim().replace(/\s+/g, "_").replace(/^[._]+|[._]+$/g, "").slice(0, 80);
 
 export function smartName(record) {
-  const base = cleanPart(record.originalFilename.replace(/\.pdf$/i, "")) || "Resume";
-  return [base, cleanPart(record.company), isoDate(record.savedAt)].filter(Boolean).join("_") + ".pdf";
+  const ext = extensionOf(record.originalFilename) && record.originalFilename.split(".").pop();
+  const stem = ext ? record.originalFilename.slice(0, -ext.length - 1) : record.originalFilename;
+  return [cleanPart(stem) || "file", cleanPart(record.label), isoDate(record.savedAt)].filter(Boolean).join("_") + (ext ? `.${ext}` : "");
 }
 
-export const downloadResume = guard(async (record, smart = false) => {
+async function mustGetFile(record) {
   const blob = await getFile(record.id);
-  if (!blob) throw new Error("This resume is no longer in the library.");
-  downloadBlob(blob, smart ? smartName(record) : record.originalFilename);
+  if (!blob) throw new Error("This file is no longer in PocketDrop.");
+  return blob;
+}
+
+export const downloadItem = guard(async (record, smart = false) => {
+  downloadBlob(await mustGetFile(record), smart ? smartName(record) : record.originalFilename);
+});
+
+// ---- Copy ----
+
+const COPY_TEXT_LIMIT = 5 * 1024 * 1024;
+
+export function canCopy(record) {
+  const { preview } = describe(record);
+  return preview === "image" || (preview === "text" && record.size <= COPY_TEXT_LIMIT);
+}
+
+// Chrome's clipboard only takes PNG, so other images are converted on the way.
+async function toPng(blob) {
+  if (blob.type === "image/png") return blob;
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    const canvas = h("canvas", { width: image.naturalWidth || 1024, height: image.naturalHeight || 1024 });
+    canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+    const png = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!png) throw new Error("too large");
+    return png;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+export const copyItem = guard(async (record) => {
+  const isImage = describe(record).preview === "image";
+  try {
+    if (isImage) {
+      // Handing over a promise keeps the click valid while the image is read.
+      await navigator.clipboard.write([new ClipboardItem({ "image/png": mustGetFile(record).then(toPng) })]);
+    } else {
+      await navigator.clipboard.writeText(await (await mustGetFile(record)).text());
+    }
+  } catch (error) {
+    console.warn(error);
+    throw new Error(`${record.originalFilename} could not be copied. ${isImage ? "The image may be damaged or too large." : "Click the panel and try again."}`);
+  }
+  toast(`${isImage ? "Image" : "Text"} copied. Press Ctrl+V to paste it.`);
 });
 
 // ---- Backup ----
 
 export const exportBackup = guard(async () => {
-  const filename = `ResumeValet-backup-${isoDate(Date.now())}.json`;
+  const filename = `PocketDrop-backup-${isoDate(Date.now())}.json`;
   // With the save dialog we know if the person cancelled, and then the reminder stays.
   let handle = null;
   if (window.showSaveFilePicker) {
     try {
       handle = await window.showSaveFilePicker({
         suggestedName: filename,
-        types: [{ description: "Resume Valet backup", accept: { "application/json": [".json"] } }],
+        types: [{ description: "PocketDrop backup", accept: { "application/json": [".json"] } }],
       });
     } catch (error) {
       if (error.name === "AbortError") return;
@@ -155,7 +239,7 @@ export const exportBackup = guard(async () => {
     downloadBlob(blob, filename);
   }
   await markBackedUp(countAtStart);
-  toast(`Backup saved with ${total} resume${total === 1 ? "" : "s"}.`);
+  toast(`Backup saved with ${total} file${total === 1 ? "" : "s"}.`);
 });
 
 export async function renderReminder(container) {
@@ -163,7 +247,7 @@ export async function renderReminder(container) {
   container.hidden = !due;
   if (!due) return container.replaceChildren();
   container.replaceChildren(
-    h("p", {}, h("strong", {}, `${count} new resumes since your last backup.`),
+    h("p", {}, h("strong", {}, `${count} new files since your last backup.`),
       " Removing the extension deletes them, so save a backup file."),
     h("div", { class: "row" },
       h("button", { class: "primary", type: "button", onclick: exportBackup }, "Export backup"),
@@ -176,8 +260,8 @@ export function confirmDelete(record) {
   return new Promise((resolve) => {
     const dialog = h("dialog", { class: "confirm" },
       h("form", { method: "dialog" },
-        h("h2", {}, "Delete this resume?"),
-        h("p", {}, `${record.company || "No company"} · ${record.originalFilename}`),
+        h("h2", {}, "Delete this file?"),
+        h("p", {}, [record.label, record.originalFilename].filter(Boolean).join(" · ")),
         h("p", { class: "muted" }, `Saved ${exactTime(record.savedAt)}. You can only get it back from a backup.`),
         h("div", { class: "row end" },
           h("button", { value: "cancel", autofocus: true }, "Keep it"),
@@ -186,8 +270,8 @@ export function confirmDelete(record) {
       const confirmed = dialog.returnValue === "delete";
       dialog.remove();
       if (confirmed) {
-        await deleteResume(record.id);
-        toast("Resume deleted.");
+        await deleteItem(record.id);
+        toast("File deleted.");
       }
       resolve(confirmed);
     }));
@@ -196,7 +280,15 @@ export function confirmDelete(record) {
   });
 }
 
-// ---- Adding PDFs, then asking for the company ----
+// ---- Adding files, then offering a label ----
+
+function pastedName(file, index) {
+  // Screenshots and copied images all arrive with the same made-up name.
+  if (!/^image\.\w+$/i.test(file.name)) return file.name;
+  const d = new Date();
+  const time = [d.getHours(), d.getMinutes(), d.getSeconds()].map(pad).join(".");
+  return `Pasted image ${isoDate(d)} ${time}${index ? ` (${index + 1})` : ""}.${extensionOf(file.name)}`;
+}
 
 export function setupAdding({ zone, input, promptBox }) {
   let queue = [];
@@ -205,22 +297,23 @@ export function setupAdding({ zone, input, promptBox }) {
 
   const storeTyped = async () => {
     const value = field?.value.trim();
-    if (value && queue[0]) await updateResume(queue[0].id, { company: value });
+    if (value && queue[0]) await updateItem(queue[0].id, { label: value });
   };
 
   const show = () => {
     const record = queue[0];
     promptBox.hidden = !record;
     if (!record) { field = null; return promptBox.replaceChildren(); }
-    field = h("input", { type: "text", id: "company-prompt", autocomplete: "off", placeholder: "e.g. Infosys" });
+    field = h("input", { type: "text", id: "label-prompt", autocomplete: "off", placeholder: "Label or tag, e.g. Capgemini" });
     const step = total > 1 ? ` (${total - queue.length + 1} of ${total})` : "";
     const form = h("form", {},
-      h("label", { htmlFor: "company-prompt" }, `Saved. Which company is it for?${step}`),
-      h("p", { class: "muted filename" }, record.originalFilename),
+      h("label", { htmlFor: "label-prompt" }, `Saved. Add a label?${step}`),
+      h("p", { class: "muted filename" }, `${record.originalFilename} · ${formatSize(record.size)}`),
       field,
       h("div", { class: "row" },
-        h("button", { class: "primary" }, "Save company"),
-        h("button", { type: "button", onclick: () => next(false) }, "Skip")),
+        h("button", { class: "primary" }, "Save label"),
+        h("button", { type: "button", onclick: () => next(false) }, "Skip"),
+        queue.length > 1 && h("button", { type: "button", onclick: () => { queue = []; show(); } }, "Skip all")),
       h("p", { class: "muted hint" }, "Enter to save, Esc to skip"));
     form.addEventListener("submit", (event) => { event.preventDefault(); next(true); });
     field.addEventListener("keydown", (event) => {
@@ -237,23 +330,28 @@ export function setupAdding({ zone, input, promptBox }) {
     show();
   });
 
-  const add = guard(async (files) => {
-    if (!files.length) return;
+  const add = guard(async (files, folders = []) => {
+    if (!files.length && !folders.length) return;
+    if (files.reduce((sum, file) => sum + file.size, 0) > 10 * 1024 * 1024) toast("Saving…");
     const { saved, rejected } = await saveFiles(files);
+    rejected.push(...folders.map((name) => ({ name, reason: "it is a folder, so zip it first" })));
     if (saved.length) {
-      await storeTyped(); // keep a half-typed name with the resume it belongs to
+      await storeTyped(); // keep a half-typed label with the file it belongs to
       queue = [...saved];
       total = saved.length;
       show();
     }
+    const large = saved.filter((record) => record.size > LARGE_FILE_BYTES);
     if (rejected.length) {
       toast(`Not saved: ${rejected.map((r) => `${r.name} (${r.reason})`).join(", ")}`, true);
+    } else if (large.length) {
+      toast(`Saved. ${large[0].originalFilename} is ${formatSize(large[0].size)}, and many sites refuse files that large.`);
     } else {
-      toast(saved.length === 1 ? "Resume saved." : `${saved.length} resumes saved.`);
+      toast(saved.length === 1 ? "File saved." : `${saved.length} files saved.`);
     }
   });
 
-  // The whole page accepts drops, so a near miss never navigates away to the PDF.
+  // The whole page accepts drops, so a near miss never navigates away to the file.
   // Our own cards are ignored, so dropping one back never saves a copy.
   const hasFiles = (event) => event.dataTransfer?.types.includes("Files") && !event.dataTransfer.types.includes(DRAG_TYPE);
   let leaveTimer;
@@ -269,7 +367,23 @@ export function setupAdding({ zone, input, promptBox }) {
     if (!hasFiles(event)) return;
     event.preventDefault();
     zone.classList.remove("over");
-    add([...event.dataTransfer.files]);
+    const files = [];
+    const folders = [];
+    for (const item of event.dataTransfer.items) {
+      if (item.kind !== "file") continue;
+      const entry = item.webkitGetAsEntry();
+      if (entry?.isDirectory) folders.push(entry.name);
+      else files.push(item.getAsFile());
+    }
+    add(files.filter(Boolean), folders);
+  });
+  document.addEventListener("paste", (event) => {
+    const files = [...event.clipboardData.files];
+    // Text copied from Word or Excel also carries a picture of itself: in a text box, keep the text.
+    const typing = event.target.closest?.("input, textarea") && event.clipboardData.types.includes("text/plain");
+    if (!files.length || typing) return;
+    event.preventDefault();
+    add(files.map((file, index) => new File([file], pastedName(file, index), { type: file.type })));
   });
   zone.addEventListener("click", () => input.click());
   input.addEventListener("change", () => { add([...input.files]); input.value = ""; });
@@ -279,45 +393,38 @@ export function setupAdding({ zone, input, promptBox }) {
   });
 }
 
-// ---- Search ----
+// ---- Search and filters ----
 
 export function matchesSearch(record, query) {
-  const text = [record.company, record.role, record.jobDescription, record.notes, record.status, record.lastUsedOn, record.originalFilename]
+  const text = [record.label, record.notes, record.originalFilename, record.lastUsedOn, describe(record).badge]
     .join("\n").toLowerCase();
   return query.toLowerCase().split(/\s+/).filter(Boolean).every((word) => text.includes(word));
 }
 
-// ---- Star, status and the details form ----
+const FILTERS = ["All", "Pinned", "Docs", "Images", "Other"];
+export const matchesFilter = (record, name) =>
+  name === "All" || (name === "Pinned" ? record.pinned : describe(record).group === name);
 
-export function starButton(record) {
-  const label = record.starred ? "Remove star" : "Star this resume";
+export function renderFilters(container, items, current, choose) {
+  redraw(container, FILTERS.map((name) => h("button", {
+    type: "button", "aria-pressed": String(name === current), data: { focusKey: `filter-${name}` },
+    onclick: () => choose(name),
+  }, name, " ", h("span", { class: "count" }, String(items.filter((record) => matchesFilter(record, name)).length)))));
+}
+
+// ---- Pin and the details form ----
+
+export function pinButton(record) {
+  const label = record.pinned ? "Unpin" : "Pin to top";
   return h("button", {
-    type: "button", class: `star${record.starred ? " on" : ""}`, title: label,
-    "aria-label": label, "aria-pressed": String(record.starred), data: { focusKey: `star-${record.id}` },
-    onclick: guard((event) => { event.stopPropagation(); return updateResume(record.id, { starred: !record.starred }); }),
-  }, record.starred ? "★" : "☆");
+    type: "button", class: `star${record.pinned ? " on" : ""}`, title: label,
+    "aria-label": label, "aria-pressed": String(record.pinned), data: { focusKey: `pin-${record.id}` },
+    onclick: guard((event) => { event.stopPropagation(); return updateItem(record.id, { pinned: !record.pinned }); }),
+  }, record.pinned ? "★" : "☆");
 }
 
-export const statusTag = (status) => h("span", { class: `status ${status.toLowerCase()}` }, status);
-
-export function webUrl(text) {
-  try {
-    const url = new URL(text.trim());
-    return ["http:", "https:"].includes(url.protocol) ? url.href : null;
-  } catch { return null; }
-}
-
-async function currentTabUrl() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  const url = webUrl(tab?.url || "");
-  if (!url) {
-    throw new Error("Chrome hasn't shared this tab's address. Go to the job page, click the Resume Valet toolbar icon there and try again, or paste the link.");
-  }
-  return url;
-}
-
-// Every field saves by itself shortly after typing stops, or on leaving the field.
-export function createDetailsForm(record, { allowTabUrl = false } = {}) {
+// Both fields save by themselves shortly after typing stops, or on leaving the field.
+export function createDetailsForm(record) {
   const state = h("p", { class: "muted save-state", role: "status" }, "Changes save automatically");
   const controls = {};
   const timers = {};
@@ -325,12 +432,12 @@ export function createDetailsForm(record, { allowTabUrl = false } = {}) {
   const save = guard(async (name) => {
     clearTimeout(timers[name]);
     delete timers[name];
-    try { await updateResume(record.id, { [name]: controls[name].value }); }
+    try { await updateItem(record.id, { [name]: controls[name].value }); }
     catch (error) { state.textContent = "Not saved"; throw error; }
     state.textContent = "Saved";
   });
 
-  const field = (name, label, control, extra) => {
+  const field = (name, label, control) => {
     control.id = `field-${name}`;
     control.value = record[name];
     controls[name] = control;
@@ -343,39 +450,14 @@ export function createDetailsForm(record, { allowTabUrl = false } = {}) {
     if (control.tagName === "INPUT") {
       control.addEventListener("keydown", (event) => { if (event.key === "Enter") save(name); });
     }
-    return h("div", { class: `field ${name}` }, h("label", { htmlFor: control.id }, label), control, extra);
+    return h("div", { class: `field ${name}` }, h("label", { htmlFor: control.id }, label), control);
   };
-
-  const input = (placeholder = "") => h("input", { type: "text", autocomplete: "off", placeholder });
-  const link = h("a", { target: "_blank", rel: "noopener noreferrer" }, "Open job link");
-  const refreshLink = () => {
-    const url = webUrl(controls.jobUrl.value);
-    link.hidden = !url;
-    if (url) link.href = url; else link.removeAttribute("href");
-  };
-  const useTab = allowTabUrl && h("button", {
-    type: "button",
-    onclick: guard(async () => {
-      controls.jobUrl.value = await currentTabUrl();
-      refreshLink();
-      await save("jobUrl");
-    }),
-  }, "Use current tab URL");
-
-  const el = h("div", { class: "details-form" },
-    field("company", "Company", input("Add company")),
-    field("role", "Job role", input("e.g. Frontend Developer")),
-    field("status", "Status", h("select", {}, ...STATUSES.map((status) => h("option", {}, status)))),
-    field("jobUrl", "Job link", input("https://"), h("div", { class: "row" }, useTab, link)),
-    field("notes", "Notes", h("textarea", { rows: 3 })),
-    field("jobDescription", "Full job description",
-      h("textarea", { rows: 10, placeholder: "Paste the whole job post, so you still have it if the page is taken down." })),
-    state);
-  controls.jobUrl.addEventListener("input", refreshLink);
-  refreshLink();
 
   return {
-    el,
+    el: h("div", { class: "details-form" },
+      field("label", "Label or tag", h("input", { type: "text", autocomplete: "off", placeholder: "Add a label" })),
+      field("notes", "Notes", h("textarea", { rows: 8, placeholder: "Anything you want to find this file by later" })),
+      state),
     focus: (name) => controls[name].focus(),
     // Shows edits made in another window without touching a field being typed in.
     sync(latest) {
@@ -384,7 +466,6 @@ export function createDetailsForm(record, { allowTabUrl = false } = {}) {
           control.value = latest[name];
         }
       }
-      refreshLink();
     },
     flush: () => Promise.all(Object.keys(timers).map(save)),
   };

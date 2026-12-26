@@ -1,10 +1,11 @@
-// Runs inside the job page, only when a resume is dragged or "Attach" is pressed.
+// Runs inside the web page, only when a file is dragged or "Attach" is pressed.
 // It is sent to the page as text, so it must not use anything outside this function.
 //
-// It highlights every upload slot that accepts a PDF. Dropping on (or clicking) one
-// puts the resume in it, as if it had been picked in the page's own file dialog.
-export function showSlots({ id, name, mode }) {
-  globalThis.__resumeValet?.close();
+// It highlights every upload slot on the page. Dropping on (or clicking) one that takes
+// this type puts the file in it, as if it had been picked in the page's own file dialog.
+// Slots that refuse the type are marked too, with the reason.
+export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
+  globalThis.__pocketDrop?.close();
 
   const MAX_LEVELS = 6;
   const events = new AbortController();
@@ -30,11 +31,22 @@ export function showSlots({ id, name, mode }) {
     return found;
   }
 
-  function takesPdf(input) {
-    if (input.matches(":disabled")) return false;
-    const accept = input.accept.toLowerCase().split(",").map((part) => part.trim()).filter(Boolean);
+  const acceptList = (input) =>
+    input.accept.toLowerCase().split(",").map((part) => part.trim()).filter(Boolean);
+
+  function takesFile(input) {
+    const accept = acceptList(input);
     return !accept.length || accept.some((part) =>
-      [".pdf", "pdf", "application/pdf", "application/*", "*/*", "*", ".*"].includes(part));
+      ["*", "*/*", "*.*", ".*"].includes(part) || exts.includes(part) || exts.includes(`.${part}`) || mimes.includes(part) ||
+      (part.endsWith("/*") && mimes.some((type) => type.startsWith(part.slice(0, -1)))));
+  }
+
+  function whyNot(input) {
+    const names = { "image/*": "images", "video/*": "videos", "audio/*": "audio" };
+    const takes = [...new Set(acceptList(input).map((part) =>
+      names[part] || part.replace(/^\./, "").replace(/^.*[/.]/, "").toUpperCase()))];
+    const list = takes.length > 5 ? `${takes.slice(0, 5).join(", ")} and similar` : takes.join(", ");
+    return `only takes ${list}`;
   }
 
   function isUsable(el) {
@@ -56,24 +68,35 @@ export function showSlots({ id, name, mode }) {
     return null;
   }
 
-  const inputs = fileInputs(document);
-  const pdfInputs = inputs.filter(takesPdf);
-  const slots = pdfInputs
-    .map((input) => ({ input, part: visiblePart(input, inputs) }))
-    .filter((slot) => slot.part);
+  const inputs = fileInputs(document).filter((input) => !input.matches(":disabled"));
+  const slots = inputs
+    .map((input) => ({ input, part: visiblePart(input, inputs), fits: takesFile(input) }))
+    .filter((slot) => slot.part && (slot.fits || mode === "drag"));
+  const refusing = inputs.filter((input) => !takesFile(input));
 
   // Chat apps often have no visible upload box, only a hidden file input or a message box.
-  const onlyInput = pdfInputs.length === 1 ? pdfInputs[0] : null;
+  const fitting = inputs.filter(takesFile);
+  const onlyInput = fitting.length === 1 ? fitting[0] : null;
   const hasMessageBox = [...document.querySelectorAll("textarea, [contenteditable]")].some(isUsable);
 
   // ---- Putting the file in ----
 
+  // Chrome limits the size of one message, so the file arrives in pieces.
   async function loadFile() {
-    const reply = await chrome.runtime.sendMessage({ type: "get-file", id });
-    if (!reply?.base64) throw new Error("no file");
-    const binary = atob(reply.base64);
-    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
-    return new File([bytes], name, { type: "application/pdf" });
+    const parts = [];
+    let size = Infinity;
+    for (let start = 0; start < size;) {
+      const reply = await chrome.runtime.sendMessage({ type: "file-part", id, start });
+      if (!reply?.base64) throw new Error("The file could not be read.");
+      const binary = atob(reply.base64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      parts.push(bytes);
+      start += bytes.length;
+      size = reply.size;
+      if (start < size) say(`Adding ${name}… ${Math.round((start / size) * 100)}%`, false);
+    }
+    return new File(parts, name, { type: mime, lastModified: Date.now() });
   }
 
   function carrier(file) {
@@ -91,20 +114,33 @@ export function showSlots({ id, name, mode }) {
 
   // Away from the highlighted boxes, the page's own code has to take the file (see replayInPage).
   async function handToPage(point, file) {
-    const reply = await chrome.runtime.sendMessage({ type: "replay", id, name, point });
+    // A file input in the page is how the file itself crosses over, with no copying.
+    const token = crypto.randomUUID();
+    const courier = document.createElement("input");
+    courier.type = "file";
+    courier.dataset.pocketdrop = token;
+    courier.files = carrier(file).files;
+    host.append(courier);
+    const reply = await chrome.runtime.sendMessage({ type: "replay", token, point });
+    courier.remove();
     if (reply?.taken) return true;
     return onlyInput ? putInInput(onlyInput, file) : false;
   }
 
-  async function place(put) {
+  const refusal = (input) => `${name} is ${/^[AEFHILMNORSX8]/.test(kind) ? "an" : "a"} ${kind} file, but this upload box ${whyNot(input)}.`;
+
+  async function place(put, slot) {
     stopChoosing();
+    if (slot && !slot.fits) return say(refusal(slot.input));
     let message = `Added ${name}. Check that it shows here before you send.`;
     try {
       if (await put(await loadFile())) chrome.runtime.sendMessage({ type: "attached", id });
-      else message = boxes.length ? "This spot doesn't take files. Drop on a highlighted box." : "This page didn't take the PDF. Open the chat or upload step first, then try again.";
+      else if (refusing.length) message = refusal(refusing[0]);
+      else if (boxes.length) message = "This spot doesn't take files. Drop on a highlighted box.";
+      else message = `This page didn't take ${name}. Open the chat or upload step first, then try again.`;
     } catch (error) {
-      console.error("Resume Valet:", error);
-      message = "The resume could not be added. Reload this page and try again.";
+      console.error("PocketDrop:", error);
+      message = `${name} could not be added. Reload this page and try again.`;
     }
     say(message);
   }
@@ -113,33 +149,36 @@ export function showSlots({ id, name, mode }) {
 
   function paint(el, css) { el.style.cssText = `all:initial;position:fixed;box-sizing:border-box;${css}`; return el; }
 
-  function say(message) {
-    const note = paint(document.createElement("div"),
-      "left:50%;top:18px;transform:translateX(-50%);max-width:min(440px,90vw);padding:12px 18px;background:#1f3f6b;color:#fff;border-radius:8px;font:14px/1.45 Segoe UI,system-ui,sans-serif;box-shadow:0 4px 18px rgb(0 0 0/35%)");
+  let note = null;
+  function say(message, final = true) {
+    note ||= root.appendChild(paint(document.createElement("div"),
+      "left:50%;top:18px;transform:translateX(-50%);max-width:min(440px,90vw);padding:12px 18px;background:#1f3f6b;color:#fff;border-radius:8px;overflow-wrap:anywhere;font:14px/1.45 Segoe UI,system-ui,sans-serif;box-shadow:0 4px 18px rgb(0 0 0/35%)"));
     note.setAttribute("role", "status");
     note.textContent = message;
-    root.append(note);
-    setTimeout(close, 6000);
+    if (final) setTimeout(close, 6000);
   }
 
-  const boxes = slots.map(({ input, part }) => {
+  const boxes = slots.map((slot) => {
     const box = document.createElement("div");
-    box.textContent = mode === "drag" ? "Drop resume here" : "Put resume here";
+    const why = slot.fits ? "" : whyNot(slot.input);
+    box.textContent = slot.fits ? "Drop file here" : why[0].toUpperCase() + why.slice(1);
+    if (slot.fits && mode !== "drag") box.textContent = "Put file here";
     root.append(box);
-    box.addEventListener("click", () => place((file) => putInInput(input, file)));
-    return { box, part, input };
+    box.addEventListener("click", () => place((file) => putInInput(slot.input, file), slot));
+    return { ...slot, box };
   });
 
   let hovered = null;
   function position() {
-    for (const { box, part } of boxes) {
+    for (const { box, part, fits } of boxes) {
       const at = part.getBoundingClientRect();
       const width = Math.max(at.width, 170);
       const height = Math.max(at.height, 46);
       const on = box === hovered;
+      const color = fits ? "#1f3f6b" : "#9b2c24";
       paint(box, `left:${Math.max(0, at.left)}px;top:${at.top + (at.height - height) / 2}px;width:${width}px;height:${height}px;` +
         "display:flex;align-items:center;justify-content:center;text-align:center;cursor:pointer;pointer-events:auto;border-radius:8px;" +
-        `border:2px dashed #1f3f6b;font:600 14px Segoe UI,system-ui,sans-serif;color:${on ? "#fff" : "#1f3f6b"};background:${on ? "#1f3f6b" : "rgb(255 255 255/94%)"}`);
+        `border:2px dashed ${color};font:600 14px Segoe UI,system-ui,sans-serif;color:${on ? "#fff" : color};background:${on ? color : "rgb(255 255 255/94%)"}`);
     }
   }
   position();
@@ -173,7 +212,7 @@ export function showSlots({ id, name, mode }) {
   }
 
   if (mode === "drag") {
-    const own = (event) => event.isTrusted && event.dataTransfer?.types.includes("application/x-resume-valet");
+    const own = (event) => event.isTrusted && event.dataTransfer?.types.includes("application/x-pocketdrop");
     for (const type of ["dragenter", "dragover", "dragleave"]) {
       listen(type, (event) => {
         if (!own(event)) return;
@@ -189,7 +228,7 @@ export function showSlots({ id, name, mode }) {
       event.stopImmediatePropagation();
       const slot = boxAt(event);
       const point = { x: event.clientX, y: event.clientY };
-      place((file) => slot ? putInInput(slot.input, file) : handToPage(point, file));
+      place((file) => slot ? putInInput(slot.input, file) : handToPage(point, file), slot);
     });
   } else {
     listen("keydown", (event) => { if (event.key === "Escape") close(); });
@@ -197,12 +236,16 @@ export function showSlots({ id, name, mode }) {
     listen("pointermove", (event) => { hovered = boxAt(event)?.box || null; });
   }
 
-  globalThis.__resumeValet = {
+  globalThis.__pocketDrop = {
     close,
     stopChoosing,
     fillOnly: () => place((file) => boxes.length ? putInInput(boxes[0].input, file) : handToPage(null, file)),
   };
-  return { slots: boxes.length, fallback: Boolean(onlyInput) || hasMessageBox };
+  return {
+    slots: boxes.filter((box) => box.fits).length,
+    fallback: Boolean(onlyInput) || hasMessageBox,
+    refusal: refusing.length ? refusal(refusing[0]) : "",
+  };
 }
 
 // Runs among the page's own scripts, and must not use anything outside this function.
@@ -211,10 +254,12 @@ export function showSlots({ id, name, mode }) {
 // looks inside may have taken it. Some editors look and then ignore the file, so if
 // nothing new appears on the page, the next way is tried as well.
 // Resolves to true if the page looked at the file.
-export async function replayInPage({ base64, name, point }) {
+export async function replayInPage({ token, point }) {
   const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
-  const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
-  const file = new File([bytes], name, { type: "application/pdf", lastModified: Date.now() });
+  const courier = document.querySelector(`input[data-pocketdrop="${token}"]`);
+  const file = courier?.files[0];
+  courier?.remove();
+  if (!file) return false;
 
   function watched() {
     const data = new DataTransfer();

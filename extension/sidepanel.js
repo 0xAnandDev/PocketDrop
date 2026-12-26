@@ -1,14 +1,18 @@
-import { STATUSES, listResumes, getFile, blobToBase64, updateResume, onChange } from "./db.js";
+import { listItems, getFile, blobToBase64, onChange } from "./db.js";
+import { matchInfo } from "./types.js";
+import { showPreview } from "./preview.js";
 import { showSlots } from "./attach.js";
 import {
   DRAG_TYPE, h, guard, toast, redraw, timeLine, keepTimesFresh, setupAdding, renderReminder,
-  matchesSearch, starButton, lastUsed, downloadResume, createDetailsForm, confirmDelete,
+  matchesSearch, matchesFilter, renderFilters, titleOf, badge, fileLine, lastUsed, pinButton, iconButton,
+  downloadItem, canCopy, copyItem, createDetailsForm, confirmDelete,
 } from "./shared.js";
 
-const RECENT_LIMIT = 15;
+const RECENT_LIMIT = 30;
 const $ = (id) => document.getElementById(id);
 let all = [];
-let open = null; // { id, form } while the details view is showing
+let filter = "All";
+let open = null; // { id, form, free } while the details view is showing
 
 // Goes to the library tab if one is already open, otherwise opens one.
 const openLibrary = guard(async (id = "") => {
@@ -25,30 +29,40 @@ const openLibrary = guard(async (id = "") => {
 
 const closeDetails = guard(async () => {
   await open?.form.flush();
+  open?.free();
   open = null;
   $("details").hidden = true;
   $("details").replaceChildren();
   $("home").hidden = false;
 });
 
-function showDetails(record) {
-  const form = createDetailsForm(record, { allowTabUrl: true });
-  open = { id: record.id, form };
+const showDetails = guard(async (record) => {
+  const form = createDetailsForm(record);
+  const mine = { id: record.id, form, free: () => {} };
+  open = mine;
+  const box = h("div", { class: "frame" });
   $("details").replaceChildren(
     h("header", { class: "bar" },
       h("button", { type: "button", onclick: closeDetails }, "← Back"),
-      h("button", { type: "button", onclick: async () => { await form.flush(); openLibrary(record.id); } }, "Preview in library")),
-    h("p", { class: "filename" }, record.originalFilename),
+      h("button", { type: "button", onclick: async () => { await form.flush(); openLibrary(record.id); } }, "Open in library")),
+    h("p", { class: "filename" }, h("strong", {}, record.originalFilename)),
+    fileLine({ ...record, label: "" }),
     timeLine(record.savedAt),
     form.el,
-    h("button", { type: "button", class: "danger", onclick: () => confirmDelete(record) }, "Delete resume"));
+    box,
+    h("div", { class: "row" },
+      canCopy(record) && h("button", { type: "button", onclick: () => copyItem(record) }, "Copy"),
+      h("button", { type: "button", onclick: () => downloadItem(record) }, "Download"),
+      h("button", { type: "button", class: "danger", onclick: () => confirmDelete(record) }, "Delete")));
   $("home").hidden = true;
   $("details").hidden = false;
   scrollTo(0, 0);
-  form.focus("company");
-}
+  form.focus("label");
+  const free = await showPreview(record, box, () => open === mine);
+  if (open === mine) mine.free = free; else free();
+});
 
-// ---- Putting a resume into the job page ----
+// ---- Putting a file into the page ----
 
 const ALL_SITES = { origins: ["*://*/*"] };
 const hideAccessNotice = () => { $("access").hidden = true; };
@@ -68,15 +82,15 @@ async function startSlots(record, mode) {
     func, args, injectImmediately: true,
   });
   try {
-    const frames = await run(showSlots, [{ id: record.id, name: record.originalFilename, mode }]);
+    const frames = await run(showSlots, [{ id: record.id, name: record.originalFilename, mime: record.mime, ...matchInfo(record), mode }]);
     // A crash inside the page comes back as an empty result, not as an error.
-    if (!frames.find((frame) => frame.frameId === 0)?.result) throw new PageError("Resume Valet hit a problem on this page. Use Download for now, and report which site it was.");
+    if (!frames.find((frame) => frame.frameId === 0)?.result) throw new PageError("PocketDrop hit a problem on this page. Use Download for now, and report which site it was.");
     return { run, frames: frames.filter((frame) => frame.result) };
   } catch (error) {
     if (error instanceof PageError) throw error;
     console.warn(error);
     if (await chrome.permissions.contains(ALL_SITES)) {
-      throw new Error("Chrome doesn't let extensions add files to this page. Open the job form or chat in this tab first.");
+      throw new Error("Chrome doesn't let extensions add files to this page. Open the form or chat in this tab first.");
     }
     localStorage.removeItem("accessNotNow");
     await refreshAccess();
@@ -85,15 +99,15 @@ async function startSlots(record, mode) {
   }
 }
 
-const closeSlots = () => globalThis.__resumeValet?.close();
-const stopChoosing = () => globalThis.__resumeValet?.stopChoosing();
+const closeSlots = () => globalThis.__pocketDrop?.close();
+const stopChoosing = () => globalThis.__pocketDrop?.stopChoosing();
 
 const attach = guard(async (record) => {
   let started;
   try {
     started = await startSlots(record, "click");
   } catch (error) {
-    // Ask for access right here, then carry on with the same resume.
+    // Ask for access right here, then carry on with the same file.
     if (!(error instanceof NoAccessError) || !(await chrome.permissions.request(ALL_SITES))) throw error;
     await refreshAccess();
     started = await startSlots(record, "click");
@@ -103,12 +117,13 @@ const attach = guard(async (record) => {
   const only = total === 1 ? frames.find((frame) => frame.result.slots)
     : total === 0 ? frames.find((frame) => frame.result.fallback) : null;
   if (only) {
-    await run(() => { globalThis.__resumeValet.fillOnly(); }, [], only.frameId);
+    await run(() => { globalThis.__pocketDrop.fillOnly(); }, [], only.frameId);
   } else if (total) {
-    toast("Click the highlighted box on the page where this resume should go.");
+    toast("Click the highlighted box on the page where this file should go.");
   } else {
     await run(closeSlots);
-    toast("No place for a PDF found on this page. Open the upload step first, or drag the card to where it should go.", true);
+    const refusal = frames.map((frame) => frame.result.refusal).find(Boolean);
+    toast(refusal || "No place for a file found on this page. Open the upload step first, or drag the card to where it should go.", true);
   }
 });
 
@@ -121,17 +136,17 @@ let ready = null; // { id, link }
 const prepareFile = guard(async (record) => {
   if (ready?.id === record.id || record.size > MAX_LINK_BYTES) return;
   const blob = await getFile(record.id);
-  if (blob) ready = { id: record.id, link: `data:application/pdf;base64,${await blobToBase64(blob)}` };
+  if (blob) ready = { id: record.id, link: `data:${record.mime};base64,${await blobToBase64(blob)}` };
 });
 
 function startFileDrag(event, record) {
   event.stopPropagation(); // not a card drag
   if (ready?.id !== record.id) {
     event.preventDefault();
-    toast("This file can't be dragged out. Click Download instead.", true);
+    toast("This file is too large to drag out. Click Download instead.", true);
     return;
   }
-  event.dataTransfer.setData("DownloadURL", `application/pdf:${record.originalFilename}:${ready.link}`);
+  event.dataTransfer.setData("DownloadURL", `${record.mime}:${record.originalFilename.replaceAll(":", "_")}:${ready.link}`);
   event.dataTransfer.setData(DRAG_TYPE, "1");
   event.dataTransfer.effectAllowed = "copy";
 }
@@ -148,7 +163,7 @@ async function endDrag(event) {
   const drag = await dragging?.catch(() => null);
   dragging = null;
   if (drag && missed) {
-    toast("The page didn't get the resume. Press Attach instead, or drag the Download button for a desktop app or folder.", true);
+    toast("The page didn't get the file. Press Attach instead, or drag the Download button for a desktop app or folder.", true);
   }
   await drag?.run(stopChoosing).catch(() => {}); // the page may have moved on already
 }
@@ -156,21 +171,12 @@ async function endDrag(event) {
 $("allow").addEventListener("click", guard(async () => {
   if (await chrome.permissions.request(ALL_SITES)) {
     hideAccessNotice();
-    toast("Ready. Drag a resume into any form or chat.");
+    toast("Ready. Drag a file into any form or chat.");
   }
 }));
 $("not-now").addEventListener("click", () => { localStorage.setItem("accessNotNow", "yes"); hideAccessNotice(); });
 
-// ---- Recent list ----
-
-function statusPicker(record) {
-  const picker = h("select", {
-    class: `status-picker ${record.status.toLowerCase()}`, "aria-label": "Status", data: { focusKey: `status-${record.id}` },
-    onchange: guard(() => updateResume(record.id, { status: picker.value })),
-  }, ...STATUSES.map((status) => h("option", {}, status)));
-  picker.value = record.status;
-  return picker;
-}
+// ---- List ----
 
 function card(record) {
   return h("article", {
@@ -179,32 +185,34 @@ function card(record) {
     onpointerenter: () => prepareFile(record),
   },
     h("div", { class: "card-top" },
-      h("h3", { class: record.company ? "" : "empty" }, record.company || "No company yet"),
-      statusPicker(record), starButton(record)),
-    record.role && h("p", {}, record.role),
-    h("p", { class: "muted filename" }, record.originalFilename),
-    timeLine(record.savedAt),
-    lastUsed(record),
+      badge(record),
+      h("div", { class: "grow" },
+        h("h3", {}, titleOf(record)),
+        fileLine(record),
+        timeLine(record.savedAt),
+        lastUsed(record)),
+      pinButton(record)),
     h("div", { class: "row" },
       h("button", { type: "button", class: "primary", data: { focusKey: `attach-${record.id}` }, onclick: () => attach(record) }, "Attach"),
       h("button", { type: "button", data: { focusKey: `edit-${record.id}` }, onclick: () => showDetails(record) }, "Details"),
-      h("button", {
-        type: "button", draggable: true, title: "Click to download, or drag to a folder or desktop app", data: { focusKey: `get-${record.id}` },
-        onclick: () => downloadResume(record),
+      h("span", { class: "grow" }),
+      canCopy(record) && iconButton("copy", "Copy", { data: { focusKey: `copy-${record.id}` }, onclick: () => copyItem(record) }),
+      iconButton("download", "Download, or drag to a folder or desktop app", {
+        draggable: true, data: { focusKey: `get-${record.id}` }, onclick: () => downloadItem(record),
         ondragstart: (event) => startFileDrag(event, record), ondragend: (event) => event.stopPropagation(),
-      }, "Download"),
-      h("button", { type: "button", class: "danger", data: { focusKey: `delete-${record.id}` }, onclick: () => confirmDelete(record) }, "Delete")));
+      }),
+      iconButton("trash", "Delete", { class: "danger", data: { focusKey: `delete-${record.id}` }, onclick: () => confirmDelete(record) })));
 }
 
 function renderList() {
-  const query = $("search").value.trim();
-  const found = query ? all.filter((record) => matchesSearch(record, query)) : all;
+  renderFilters($("filters"), all, filter, (name) => { filter = name; renderList(); });
+  const found = all.filter((record) => matchesFilter(record, filter) && matchesSearch(record, $("search").value));
   const nodes = found.slice(0, RECENT_LIMIT).map(card);
-  $("list-title").textContent = query ? `${found.length} found` : "Recent";
+  $("filters").hidden = !all.length;
   $("tip").hidden = !all.length;
   $("zone").classList.toggle("small", all.length > 0);
-  if (all.length && !found.length) nodes.push(h("p", { class: "muted" }, "No resumes match. Try a company, role or a word from the job description."));
-  if (!all.length) nodes.push(h("p", { class: "muted" }, "Your saved resumes will show here, newest first."));
+  if (all.length && !found.length) nodes.push(h("p", { class: "muted" }, "No files match. Try another word or filter."));
+  if (!all.length) nodes.push(h("p", { class: "muted" }, "Files you save show here, ready to drag into any page."));
   if (found.length > RECENT_LIMIT) {
     nodes.push(h("button", { type: "button", onclick: () => openLibrary() }, `See all ${all.length} in the library`));
   }
@@ -212,7 +220,7 @@ function renderList() {
 }
 
 const refresh = guard(async () => {
-  all = await listResumes();
+  all = await listItems();
   renderList();
   await renderReminder($("reminder"));
   if (open) {

@@ -3,32 +3,32 @@ import { replayInPage } from "./attach.js";
 
 // Clicking the toolbar icon opens the side panel.
 // The panel is opened from onClicked rather than with openPanelOnActionClick: true,
-// because Chrome only grants activeTab (access to the current job page) this way.
+// because Chrome only grants activeTab (access to the current page) this way.
 chrome.sidePanel
   .setPanelBehavior({ openPanelOnActionClick: false })
-  .catch((error) => console.error("Resume Valet: could not set side panel behavior", error));
+  .catch((error) => console.error("PocketDrop: could not set side panel behavior", error));
 
 chrome.action.onClicked.addListener((tab) => {
   chrome.sidePanel.open({ windowId: tab.windowId })
-    .catch((error) => console.error("Resume Valet: could not open the side panel", error));
+    .catch((error) => console.error("PocketDrop: could not open the side panel", error));
 });
 
-async function readPdf(id) {
-  const blob = await getFile(id);
-  return blob ? blobToBase64(blob) : null;
-}
+const PART_BYTES = 6 * 1024 * 1024; // well under Chrome's 64 MB limit for one message
 
 async function handle(message, sender) {
-  if (message.type === "get-file") return { base64: await readPdf(message.id) };
+  if (message.type === "file-part") {
+    const blob = await getFile(message.id);
+    if (!blob) return {};
+    const part = blob.slice(message.start, message.start + PART_BYTES);
+    return { base64: await blobToBase64(part), size: blob.size };
+  }
   if (message.type === "replay") {
-    const base64 = await readPdf(message.id);
-    if (!base64) return { taken: false };
     const [frame] = await chrome.scripting.executeScript({
       target: { tabId: sender.tab.id, frameIds: [sender.frameId] },
       world: "MAIN",
       injectImmediately: true,
       func: replayInPage,
-      args: [{ base64, name: message.name, point: message.point }],
+      args: [{ token: message.token, point: message.point }],
     });
     return { taken: frame?.result === true };
   }
@@ -39,7 +39,7 @@ async function handle(message, sender) {
   return {};
 }
 
-// Only attach.js, running in the page where a resume is being placed, sends these.
+// Only attach.js, running in the page where a file is being placed, sends these.
 chrome.runtime.onMessage.addListener((message, sender, reply) => {
   handle(message, sender).then(reply, (error) => { console.error(error); reply({}); });
   return true;

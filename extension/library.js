@@ -1,64 +1,76 @@
-import { STATUSES, listResumes, getFile, importBackup, onChange } from "./db.js";
+import { listItems, importBackup, getFile, onChange } from "./db.js";
+import { describe, formatSize } from "./types.js";
+import { showPreview } from "./preview.js";
 import {
   h, guard, toast, redraw, timeLine, dayGroup, keepTimesFresh, setupAdding, renderReminder,
-  matchesSearch, starButton, statusTag, lastUsed, downloadResume, smartName, exportBackup, createDetailsForm, confirmDelete,
+  matchesSearch, matchesFilter, renderFilters, titleOf, badge, fileLine, lastUsed, pinButton,
+  downloadItem, smartName, canCopy, copyItem, exportBackup, createDetailsForm, confirmDelete,
 } from "./shared.js";
 
 const $ = (id) => document.getElementById(id);
-const FILTERS = ["All", "Starred", ...STATUSES];
 let all = [];
 let filter = "All";
-let selected = null; // { id, form, url }
+let selected = null; // { id, form, free }
 
 // ---- List ----
-
-const matchesFilter = (record, name) =>
-  name === "All" || (name === "Starred" ? record.starred : record.status === name);
 
 function card(record) {
   const current = selected?.id === record.id;
   return h("article", { class: `card selectable${current ? " current" : ""}`, data: { id: record.id }, onclick: () => select(record.id) },
     h("div", { class: "card-top" },
-      h("h3", { class: record.company ? "" : "empty" },
-        h("button", {
+      badge(record),
+      h("div", { class: "grow" },
+        h("h3", {}, h("button", {
           type: "button", class: "plain", "aria-current": String(current), data: { focusKey: `open-${record.id}` },
-        }, record.company || "No company yet")),
-      starButton(record)),
-    record.role && h("p", {}, record.role),
-    h("p", { class: "muted filename" }, record.originalFilename),
-    lastUsed(record),
-    h("div", { class: "card-foot" }, timeLine(record.savedAt), statusTag(record.status)));
+        }, titleOf(record))),
+        fileLine(record),
+        timeLine(record.savedAt),
+        lastUsed(record)),
+      pinButton(record)));
 }
 
 function renderList() {
-  redraw($("filters"), FILTERS.map((name) => h("button", {
-    type: "button", "aria-pressed": String(name === filter), data: { focusKey: `filter-${name}` },
-    onclick: () => { filter = name; renderList(); },
-  }, `${name} ${all.filter((record) => matchesFilter(record, name)).length}`)));
-
+  renderFilters($("filters"), all, filter, (name) => { filter = name; renderList(); });
   const shown = all.filter((record) => matchesFilter(record, filter) && matchesSearch(record, $("search").value));
   const nodes = [];
   let group = null;
   for (const record of shown) {
-    const name = dayGroup(record.savedAt);
+    const name = record.pinned ? "Pinned" : dayGroup(record.savedAt);
     if (name !== group) { nodes.push(h("h2", {}, name)); group = name; }
     nodes.push(card(record));
   }
   if (!shown.length) {
     nodes.push(h("p", { class: "muted" }, all.length
-      ? "No resumes match. Try a different word or filter."
-      : "No resumes yet. Drop a PDF above, or import a backup."));
+      ? "No files match. Try another word or filter."
+      : "No files yet. Drop one above, or import a backup."));
   }
   redraw($("list"), nodes);
 }
 
-// ---- Selected resume ----
+async function renderStorage() {
+  const used = all.reduce((sum, record) => sum + record.size, 0);
+  const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+  $("storage").textContent = `${all.length} file${all.length === 1 ? "" : "s"} · ${formatSize(used)} used` +
+    (quota > usage ? ` · ${formatSize(quota - usage)} available` : "");
+}
+
+// ---- Selected file ----
 
 function clearViewer() {
-  $("viewer").replaceChildren(h("p", { class: "muted placeholder" }, "Select a resume to preview it."));
-  if (selected?.url) URL.revokeObjectURL(selected.url);
+  $("viewer").replaceChildren(h("p", { class: "muted placeholder" }, "Select a file to preview it."));
+  selected?.free();
   selected = null;
 }
+
+// Text is opened as plain text, and SVG not at all: either could otherwise run as a web page.
+const canOpen = (record) => describe(record).preview && record.mime !== "image/svg+xml";
+const openInTab = guard(async (record) => {
+  const blob = await getFile(record.id);
+  const type = describe(record).preview === "text" ? "text/plain;charset=utf-8" : record.mime;
+  const url = URL.createObjectURL(new Blob([blob], { type }));
+  await chrome.tabs.create({ url });
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+});
 
 const select = guard(async (id) => {
   if (selected?.id === id) return;
@@ -68,36 +80,37 @@ const select = guard(async (id) => {
   clearViewer();
 
   const form = createDetailsForm(record);
-  const mine = { id, form, url: null };
+  const mine = { id, form, free: () => {} };
   selected = mine;
   const latest = () => all.find((item) => item.id === id) || record;
-  const frameBox = h("div", { class: "frame" });
-  const smart = h("button", { type: "button", id: "download-smart", onclick: async () => { await form.flush(); downloadResume(latest(), true); } }, "Download with company name");
+  const box = h("div", { class: "frame" });
+  const smart = h("button", { type: "button", id: "download-smart", onclick: async () => { await form.flush(); downloadItem(latest(), true); } }, "Download with label");
   smart.title = smartName(record);
   smart.addEventListener("pointerenter", () => { smart.title = smartName(latest()); });
 
   $("viewer").replaceChildren(
     h("section", { class: "preview" },
       h("div", { class: "bar" },
-        h("div", { class: "grow" }, h("p", { class: "filename" }, record.originalFilename), timeLine(record.savedAt)),
-        h("button", { type: "button", id: "download", class: "primary", onclick: () => downloadResume(latest()) }, "Download"),
-        smart),
-      frameBox),
+        h("div", { class: "grow" }, h("p", { class: "filename" }, record.originalFilename),
+          h("p", { class: "time" }, `${formatSize(record.size)} · ${record.mime}`)),
+        canCopy(record) && h("button", { type: "button", id: "copy", onclick: () => copyItem(record) }, "Copy"),
+        canOpen(record) && h("button", { type: "button", id: "open", onclick: () => openInTab(record) }, "Open in new tab"),
+        smart,
+        h("button", { type: "button", id: "download", class: "primary", onclick: () => downloadItem(record) }, "Download")),
+      box),
     h("section", { class: "side" }, form.el,
-      h("button", { type: "button", id: "delete", class: "danger", onclick: () => confirmDelete(latest()) }, "Delete resume")));
+      h("button", { type: "button", id: "delete", class: "danger", onclick: () => confirmDelete(latest()) }, "Delete file")));
   history.replaceState(null, "", `#${id}`);
   renderList();
 
-  const blob = await getFile(id);
-  if (selected !== mine || !blob) return; // another resume was picked meanwhile
-  mine.url = URL.createObjectURL(blob);
-  frameBox.replaceChildren(h("iframe", { src: mine.url, title: `Preview of ${record.originalFilename}` }));
+  const free = await showPreview(record, box, () => selected === mine);
+  if (selected === mine) mine.free = free; else free();
 });
 
 // ---- Wiring ----
 
 const refresh = guard(async () => {
-  all = await listResumes();
+  all = await listItems();
   if (selected) {
     const latest = all.find((record) => record.id === selected.id);
     if (latest) selected.form.sync(latest);
@@ -105,6 +118,7 @@ const refresh = guard(async () => {
   }
   renderList();
   await renderReminder($("reminder"));
+  await renderStorage();
 });
 
 $("search").addEventListener("input", renderList);

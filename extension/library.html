@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width">
-  <title>Resume Valet library</title>
+  <title>PocketDrop library</title>
   <link rel="icon" href="icons/icon48.png">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body class="library">
   <header class="bar top">
     <img src="icons/logo.svg" alt="" width="28" height="28">
-    <h1>Resume Valet</h1>
-    <input id="search" type="search" placeholder="Search company, role, job description, notes…" aria-label="Search resumes">
+    <h1>PocketDrop</h1>
+    <input id="search" type="search" placeholder="Search files, tags, or notes" aria-label="Search files, tags, or notes">
     <button id="export" type="button">Export backup</button>
     <button id="import" type="button">Import backup</button>
     <input id="import-file" type="file" accept=".json,application/json" hidden>
@@ -20,13 +20,14 @@
     <aside>
       <section id="reminder" class="notice" hidden></section>
       <button id="zone" class="zone small" type="button">
-        <strong>Drop resume PDFs here</strong>
-        <span>or click to choose files</span>
+        <strong>Drop any file here</strong>
+        <span>click to browse, or press Ctrl+V to paste</span>
       </button>
-      <input id="file" type="file" accept=".pdf,application/pdf" multiple hidden>
+      <input id="file" type="file" multiple hidden>
       <section id="prompt" class="prompt" hidden></section>
-      <div id="filters" class="filters" role="group" aria-label="Filter resumes"></div>
+      <div id="filters" class="filters" role="group" aria-label="Filter files"></div>
       <div id="list"></div>
+      <p id="storage" class="muted storage"></p>
     </aside>
     <main id="viewer"></main>
   </div>

@@ -3,18 +3,18 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width">
-  <title>Resume Valet</title>
+  <title>PocketDrop</title>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body class="panel">
   <main id="home">
     <header class="bar">
-      <h1 class="visually-hidden">Resume Valet</h1>
-      <input id="search" type="search" placeholder="Search resumes" aria-label="Search resumes">
+      <h1 class="visually-hidden">PocketDrop</h1>
+      <input id="search" type="search" placeholder="Search files, tags, or notes" aria-label="Search files, tags, or notes">
       <button id="open-library" type="button">Library</button>
     </header>
     <section id="access" class="notice" hidden>
-      <p><strong>Allow access to drag into websites</strong> Without it, Chrome blocks dropping a resume into job forms and chats. It is used only when you drag or attach a resume, or copy a job link.</p>
+      <p><strong>Allow access to drag into websites</strong> Without it, Chrome blocks dropping files into forms and chats. It is used only when you drag or attach a file.</p>
       <div class="row">
         <button id="allow" class="primary" type="button">Allow access</button>
         <button id="not-now" type="button">Not now</button>
@@ -22,13 +22,13 @@
     </section>
     <section id="reminder" class="notice" hidden></section>
     <button id="zone" class="zone" type="button">
-      <strong>Drop resume PDFs here</strong>
-      <span>or click to choose files</span>
+      <strong>Drop any file here</strong>
+      <span>click to browse, or press Ctrl+V to paste</span>
     </button>
-    <input id="file" type="file" accept=".pdf,application/pdf" multiple hidden>
+    <input id="file" type="file" multiple hidden>
     <section id="prompt" class="prompt" hidden></section>
-    <h2 id="list-title">Recent</h2>
-    <p id="tip" class="muted hint" hidden>Drag a card into a web page, or press Attach. For a desktop app or folder, drag its Download button.</p>
+    <div id="filters" class="filters" role="group" aria-label="Filter files" hidden></div>
+    <p id="tip" class="muted hint" hidden>Drag a card into a web page, or press Attach. For a desktop app or folder, drag its download icon.</p>
     <div id="list"></div>
   </main>
   <main id="details" hidden></main>
