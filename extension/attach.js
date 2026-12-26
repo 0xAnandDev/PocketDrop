@@ -61,12 +61,9 @@ export function showSlots({ id, name, mode }) {
     .map((input) => ({ input, part: visiblePart(input, inputs) }))
     .filter((slot) => slot.part);
 
-  // Chat apps often have no visible upload box: just one hidden file input,
-  // or a message box that accepts pasted files. Use those only when unambiguous.
+  // Chat apps often have no visible upload box, only a hidden file input or a message box.
   const onlyInput = pdfInputs.length === 1 ? pdfInputs[0] : null;
-  const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
-  const editables = [...document.querySelectorAll(EDITABLE)].filter(isUsable);
-  const onlyEditable = editables.length === 1 ? editables[0] : null;
+  const hasMessageBox = [...document.querySelectorAll("textarea, [contenteditable]")].some(isUsable);
 
   // ---- Putting the file in ----
 
@@ -91,43 +88,11 @@ export function showSlots({ id, name, mode }) {
     return true;
   }
 
-  function elementAt(point) {
-    let el = document.elementFromPoint(point.x, point.y);
-    for (let shadow; el && (shadow = chrome.dom.openOrClosedShadowRoot(el));) {
-      const inner = shadow.elementFromPoint(point.x, point.y);
-      if (!inner || inner === el) break;
-      el = inner;
-    }
-    return el;
-  }
-
-  function pasteInto(el, file) {
-    return !el.dispatchEvent(new ClipboardEvent("paste", {
-      bubbles: true, cancelable: true, composed: true, clipboardData: carrier(file),
-    }));
-  }
-
-  function putWithoutSlot(file, editable = onlyEditable) {
-    if (onlyInput) return putInInput(onlyInput, file);
-    return editable ? pasteInto(editable, file) : false;
-  }
-
-  // Away from the highlighted boxes: replay the drop with the real file.
-  async function dropOnPage(target, point, file) {
-    const dataTransfer = carrier(file);
-    const send = (el, type) => !el.dispatchEvent(new DragEvent(type, {
-      bubbles: true, cancelable: true, composed: true, dataTransfer, clientX: point.x, clientY: point.y,
-    }));
-    send(target, "dragenter");
-    send(target, "dragover");
-    // Many chat apps only reveal their drop area once a drag has arrived.
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    const spot = elementAt(point) || target;
-    if (spot !== target) send(spot, "dragenter");
-    const accepted = send(spot, "dragover");
-    if (send(spot, "drop") || accepted) return true;
-    send(spot, "dragleave");
-    return putWithoutSlot(file, target.closest?.(EDITABLE) || onlyEditable);
+  // Away from the highlighted boxes, the page's own code has to take the file (see replayInPage).
+  async function handToPage(point, file) {
+    const reply = await chrome.runtime.sendMessage({ type: "replay", id, name, point });
+    if (reply?.taken) return true;
+    return onlyInput ? putInInput(onlyInput, file) : false;
   }
 
   async function place(put) {
@@ -135,7 +100,7 @@ export function showSlots({ id, name, mode }) {
     let message = `Added ${name}. Check that it shows here before you send.`;
     try {
       if (await put(await loadFile())) chrome.runtime.sendMessage({ type: "attached", id });
-      else message = boxes.length ? "This spot doesn't take files. Drop on a highlighted box." : "This page has no place that takes a PDF here.";
+      else message = boxes.length ? "This spot doesn't take files. Drop on a highlighted box." : "This page didn't take the PDF. Open the chat or upload step first, then try again.";
     } catch (error) {
       console.error("Resume Valet:", error);
       message = "The resume could not be added. Reload this page and try again.";
@@ -222,9 +187,8 @@ export function showSlots({ id, name, mode }) {
       event.preventDefault();
       event.stopImmediatePropagation();
       const slot = boxAt(event);
-      const target = event.composedPath()[0];
       const point = { x: event.clientX, y: event.clientY };
-      place((file) => slot ? putInInput(slot.input, file) : dropOnPage(target, point, file));
+      place((file) => slot ? putInInput(slot.input, file) : handToPage(point, file));
     });
   } else {
     listen("keydown", (event) => { if (event.key === "Escape") close(); });
@@ -235,7 +199,79 @@ export function showSlots({ id, name, mode }) {
   globalThis.__resumeValet = {
     close,
     stopChoosing,
-    fillOnly: () => place((file) => boxes.length ? putInInput(boxes[0].input, file) : putWithoutSlot(file)),
+    fillOnly: () => place((file) => boxes.length ? putInInput(boxes[0].input, file) : handToPage(null, file)),
   };
-  return { slots: boxes.length, fallback: Boolean(onlyInput || onlyEditable) };
+  return { slots: boxes.length, fallback: Boolean(onlyInput) || hasMessageBox };
+}
+
+// Runs among the page's own scripts, and must not use anything outside this function.
+// Replays a paste or a drop with the real file. The file is watched, because many pages
+// cancel every drop just to stop Chrome opening the file: only a page that actually
+// looks inside has taken it. Resolves to true if the page took the file.
+export async function replayInPage({ base64, name, point }) {
+  const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+  const bytes = Uint8Array.from(atob(base64), (char) => char.charCodeAt(0));
+  const file = new File([bytes], name, { type: "application/pdf", lastModified: Date.now() });
+
+  function watched() {
+    const data = new DataTransfer();
+    data.items.add(file);
+    const state = { data, read: false };
+    for (const key of ["files", "items"]) {
+      const real = data[key];
+      Object.defineProperty(data, key, { get() { state.read = true; return real; } });
+    }
+    return state;
+  }
+
+  function elementAt({ x, y }) {
+    let el = document.elementFromPoint(x, y);
+    while (el?.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el || document.body;
+  }
+
+  // The message box is the lowest text box on a chat page; search boxes sit above it.
+  function messageBox() {
+    const visible = [...document.querySelectorAll(EDITABLE)]
+      .map((el) => ({ el, at: el.getBoundingClientRect() }))
+      .filter(({ el, at }) => at.width >= 24 && at.height >= 12 && at.top < innerHeight && el.getAttribute("role") !== "searchbox");
+    return visible.sort((a, b) => b.at.bottom - a.at.bottom)[0]?.el;
+  }
+
+  function paste(el) {
+    if (!el) return false;
+    el.focus();
+    const state = watched();
+    const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, composed: true, clipboardData: state.data });
+    el.dispatchEvent(event);
+    return state.read && event.defaultPrevented;
+  }
+
+  async function drop() {
+    const state = watched();
+    const send = (el, type) => el.dispatchEvent(new DragEvent(type, {
+      bubbles: true, cancelable: true, composed: true, dataTransfer: state.data, clientX: point.x, clientY: point.y,
+    }));
+    const target = elementAt(point);
+    send(target, "dragenter");
+    send(target, "dragover");
+    // Many chat apps only reveal their drop area once a drag has arrived.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const spot = elementAt(point);
+    if (spot !== target) send(spot, "dragenter");
+    send(spot, "dragover");
+    state.read = false; // looking during the hover does not count
+    send(spot, "drop");
+    if (!state.read) send(spot, "dragleave");
+    return state.read;
+  }
+
+  if (!point) return paste(messageBox());
+  const box = elementAt(point).closest(EDITABLE);
+  if (box && paste(box)) return true;
+  return (await drop()) || (!box && paste(messageBox()));
 }

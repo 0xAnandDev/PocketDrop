@@ -108,7 +108,9 @@ const attach = guard(async (record) => {
   }
 });
 
-// On Windows, folders and desktop apps take the file through a download link, which has
+// Dragging the Download button (Windows only) hands the file to a folder or desktop app.
+// It is separate from dragging the card, so it cannot interfere with web pages.
+// Those take the file through a download link, which has
 // to be ready the moment a drag starts. So it is prepared when the pointer reaches a card.
 const MAX_LINK_BYTES = 1.4 * 1024 * 1024; // Chrome limits links to about 2 MB of text
 let ready = null; // { id, link }
@@ -118,19 +120,32 @@ const prepareFile = guard(async (record) => {
   if (blob) ready = { id: record.id, link: `data:application/pdf;base64,${await blobToBase64(blob)}` };
 });
 
+function startFileDrag(event, record) {
+  event.stopPropagation(); // not a card drag
+  if (ready?.id !== record.id) {
+    event.preventDefault();
+    toast("This file can't be dragged out. Click Download instead.", true);
+    return;
+  }
+  event.dataTransfer.setData("DownloadURL", `application/pdf:${record.originalFilename}:${ready.link}`);
+  event.dataTransfer.setData(DRAG_TYPE, "1");
+  event.dataTransfer.effectAllowed = "copy";
+}
+
 let dragging = null;
 function startDrag(event, record) {
   event.dataTransfer.setData(DRAG_TYPE, "1");
-  if (ready?.id === record.id) {
-    event.dataTransfer.setData("DownloadURL", `application/pdf:${record.originalFilename}:${ready.link}`);
-  }
   event.dataTransfer.effectAllowed = "copy";
   dragging = startSlots(record, "drag");
   dragging.catch((error) => toast(error.message, true));
 }
-async function endDrag() {
+async function endDrag(event) {
+  const missed = event.dataTransfer.dropEffect === "none";
   const drag = await dragging?.catch(() => null);
   dragging = null;
+  if (drag && missed) {
+    toast("The page didn't get the resume. Press Attach instead, or drag the Download button for a desktop app or folder.", true);
+  }
   await drag?.run(stopChoosing).catch(() => {}); // the page may have moved on already
 }
 
@@ -169,7 +184,12 @@ function card(record) {
     h("div", { class: "row" },
       h("button", { type: "button", class: "primary", data: { focusKey: `attach-${record.id}` }, onclick: () => attach(record) }, "Attach"),
       h("button", { type: "button", data: { focusKey: `edit-${record.id}` }, onclick: () => showDetails(record) }, "Details"),
-      h("button", { type: "button", data: { focusKey: `get-${record.id}` }, onclick: () => downloadResume(record) }, "Download")));
+      h("button", {
+        type: "button", draggable: true, title: "Click to download, or drag to a folder or desktop app", data: { focusKey: `get-${record.id}` },
+        onclick: () => downloadResume(record),
+        ondragstart: (event) => startFileDrag(event, record), ondragend: (event) => event.stopPropagation(),
+      }, "Download"),
+      h("button", { type: "button", class: "danger", data: { focusKey: `delete-${record.id}` }, onclick: () => confirmDelete(record) }, "Delete")));
 }
 
 function renderList() {
