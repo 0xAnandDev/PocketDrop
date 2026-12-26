@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Resume Valet",
-  "version": "2.0.0",
-  "description": "Keeps every tailored resume by date and company, and hands the right one to a job form by drag and drop.",
+  "version": "2.1.0",
+  "description": "Keeps every tailored resume by date and company, and drops the right one into job forms and chats.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAoifgirhZ2SuaxAl+mVvAAxJ0jZ3Spzl4E6GNIbejg+y0az23oliksUjWe2+YpC5lCRbC6DP1hg+zopSQliNNAGpJeI+rr6Pb4FoNwbJArFaqLs3uKYySvrY/9qXVJeArJ9T4bW6LM8m34douvyi7bdfATzrCEnO23C7ERsz1BzACtiPicslv4u/h/qNEE2/28TQNrW11TBD3CaX88AEEyQ/NfHXnBy523gl18GdIrlXhLi6eVBf2cg8uuze+8v7GkXWoKfNJlyVj+vGFNGAk7dMQRoTRA3dM4HWbOxCewqeSmA7hTP0PeotZKN+E6w2KroDcp5cmMlxRh+Je/W3JvQIDAQAB",
   "minimum_chrome_version": "116",
   "permissions": [

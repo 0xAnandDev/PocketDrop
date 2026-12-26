@@ -6,7 +6,7 @@ A Chrome extension that keeps every tailored resume by date and company, and put
 
 - Saves every PDF separately, even when the filenames are identical.
 - Asks for the company after each drop, and keeps the role, job link, notes and full job description with the resume.
-- Drags a resume from the side panel onto a job site's upload box, with no second download.
+- Drags a resume from the side panel into a job form, chat page, folder or desktop app, with no second download.
 - Shows which site each resume was last added to.
 - Searches everything, previews PDFs, and exports and imports backups.
 
@@ -26,7 +26,7 @@ Keep the folder where it is, because Chrome runs the extension from it. After ch
 ## Put a resume into a job form
 
 1. Open the page with the upload box, then click the Resume Valet icon.
-2. Drag a resume card onto a highlighted box, or press **Attach**.
+2. Drag a resume card onto a highlighted box, or press **Attach**. In a chat page, drop it on the message box.
 3. Check that the site shows the file before you submit.
 
 ## Permissions
@@ -37,7 +37,7 @@ Keep the folder where it is, because Chrome runs the extension from it. After ch
 | `unlimitedStorage` | Stops Chrome from clearing saved PDFs when disk space is low |
 | `activeTab` | Reaches the job page where you clicked the toolbar icon |
 | `scripting` | Highlights the upload boxes and puts the PDF in the one you choose |
-| All websites (optional) | Works on every job site without clicking the icon first, including forms embedded from another site |
+| All websites (optional) | Works on every job site and chat page without clicking the icon first, including forms embedded from another site |
 
 ## Limits
 

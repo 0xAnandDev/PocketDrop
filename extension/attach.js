@@ -56,9 +56,17 @@ export function showSlots({ id, name, mode }) {
   }
 
   const inputs = fileInputs(document);
-  const slots = inputs.filter(takesPdf)
+  const pdfInputs = inputs.filter(takesPdf);
+  const slots = pdfInputs
     .map((input) => ({ input, part: visiblePart(input, inputs) }))
     .filter((slot) => slot.part);
+
+  // Chat apps often have no visible upload box: just one hidden file input,
+  // or a message box that accepts pasted files. Use those only when unambiguous.
+  const onlyInput = pdfInputs.length === 1 ? pdfInputs[0] : null;
+  const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+  const editables = [...document.querySelectorAll(EDITABLE)].filter(isUsable);
+  const onlyEditable = editables.length === 1 ? editables[0] : null;
 
   // ---- Putting the file in ----
 
@@ -83,23 +91,51 @@ export function showSlots({ id, name, mode }) {
     return true;
   }
 
-  // For drop areas with no file input: replay the drop with the real file.
-  function dropOnPage(target, point, file) {
+  function elementAt(point) {
+    let el = document.elementFromPoint(point.x, point.y);
+    for (let shadow; el && (shadow = chrome.dom.openOrClosedShadowRoot(el));) {
+      const inner = shadow.elementFromPoint(point.x, point.y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  }
+
+  function pasteInto(el, file) {
+    return !el.dispatchEvent(new ClipboardEvent("paste", {
+      bubbles: true, cancelable: true, composed: true, clipboardData: carrier(file),
+    }));
+  }
+
+  function putWithoutSlot(file, editable = onlyEditable) {
+    if (onlyInput) return putInInput(onlyInput, file);
+    return editable ? pasteInto(editable, file) : false;
+  }
+
+  // Away from the highlighted boxes: replay the drop with the real file.
+  async function dropOnPage(target, point, file) {
     const dataTransfer = carrier(file);
-    const send = (type) => !target.dispatchEvent(new DragEvent(type, {
+    const send = (el, type) => !el.dispatchEvent(new DragEvent(type, {
       bubbles: true, cancelable: true, composed: true, dataTransfer, clientX: point.x, clientY: point.y,
     }));
-    send("dragenter");
-    const accepted = send("dragover");
-    return send("drop") || accepted;
+    send(target, "dragenter");
+    send(target, "dragover");
+    // Many chat apps only reveal their drop area once a drag has arrived.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const spot = elementAt(point) || target;
+    if (spot !== target) send(spot, "dragenter");
+    const accepted = send(spot, "dragover");
+    if (send(spot, "drop") || accepted) return true;
+    send(spot, "dragleave");
+    return putWithoutSlot(file, target.closest?.(EDITABLE) || onlyEditable);
   }
 
   async function place(put) {
     stopChoosing();
-    let message = `Added ${name}. Check that it shows here before you submit.`;
+    let message = `Added ${name}. Check that it shows here before you send.`;
     try {
-      if (put(await loadFile())) chrome.runtime.sendMessage({ type: "attached", id });
-      else message = "This spot doesn't take files. Drop on a highlighted box.";
+      if (await put(await loadFile())) chrome.runtime.sendMessage({ type: "attached", id });
+      else message = boxes.length ? "This spot doesn't take files. Drop on a highlighted box." : "This page has no place that takes a PDF here.";
     } catch (error) {
       console.error("Resume Valet:", error);
       message = "The resume could not be added. Reload this page and try again.";
@@ -113,7 +149,7 @@ export function showSlots({ id, name, mode }) {
 
   function say(message) {
     const note = paint(document.createElement("div"),
-      "left:50%;top:18px;transform:translateX(-50%);max-width:min(440px,90vw);padding:12px 18px;background:#1b2a41;color:#fff;border-radius:3px;font:15px/1.4 Georgia,serif;box-shadow:0 4px 18px rgb(0 0 0/35%)");
+      "left:50%;top:18px;transform:translateX(-50%);max-width:min(440px,90vw);padding:12px 18px;background:#1f3f6b;color:#fff;border-radius:8px;font:14px/1.45 Segoe UI,system-ui,sans-serif;box-shadow:0 4px 18px rgb(0 0 0/35%)");
     note.setAttribute("role", "status");
     note.textContent = message;
     root.append(note);
@@ -136,8 +172,8 @@ export function showSlots({ id, name, mode }) {
       const height = Math.max(at.height, 46);
       const on = box === hovered;
       paint(box, `left:${Math.max(0, at.left)}px;top:${at.top + (at.height - height) / 2}px;width:${width}px;height:${height}px;` +
-        "display:flex;align-items:center;justify-content:center;text-align:center;cursor:pointer;pointer-events:auto;border-radius:3px;" +
-        `border:2px dashed #7a1f2b;font:bold 15px Georgia,serif;color:${on ? "#fff" : "#7a1f2b"};background:${on ? "#7a1f2b" : "rgb(255 253 247/92%)"}`);
+        "display:flex;align-items:center;justify-content:center;text-align:center;cursor:pointer;pointer-events:auto;border-radius:8px;" +
+        `border:2px dashed #1f3f6b;font:600 14px Segoe UI,system-ui,sans-serif;color:${on ? "#fff" : "#1f3f6b"};background:${on ? "#1f3f6b" : "rgb(255 255 255/94%)"}`);
     }
   }
   position();
@@ -199,7 +235,7 @@ export function showSlots({ id, name, mode }) {
   globalThis.__resumeValet = {
     close,
     stopChoosing,
-    fillOnly: () => place((file) => putInInput(boxes[0].input, file)),
+    fillOnly: () => place((file) => boxes.length ? putInInput(boxes[0].input, file) : putWithoutSlot(file)),
   };
-  return boxes.length;
+  return { slots: boxes.length, fallback: Boolean(onlyInput || onlyEditable) };
 }

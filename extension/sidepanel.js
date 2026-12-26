@@ -1,12 +1,13 @@
-import { listResumes, onChange } from "./db.js";
+import { STATUSES, listResumes, getFile, blobToBase64, updateResume, onChange } from "./db.js";
 import { showSlots } from "./attach.js";
 import {
-  h, guard, toast, redraw, timeLine, keepTimesFresh, setupAdding, renderReminder,
-  starButton, statusTag, lastUsed, downloadResume, createDetailsForm, confirmDelete,
+  DRAG_TYPE, h, guard, toast, redraw, timeLine, keepTimesFresh, setupAdding, renderReminder,
+  matchesSearch, starButton, lastUsed, downloadResume, createDetailsForm, confirmDelete,
 } from "./shared.js";
 
 const RECENT_LIMIT = 15;
 const $ = (id) => document.getElementById(id);
+let all = [];
 let open = null; // { id, form } while the details view is showing
 
 // Goes to the library tab if one is already open, otherwise opens one.
@@ -57,6 +58,8 @@ async function refreshAccess() {
   $("access").hidden = allowed || localStorage.getItem("accessNotNow") === "yes";
 }
 
+class NoAccessError extends Error {}
+
 async function startSlots(record, mode) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const run = (func, args = [], frameId) => chrome.scripting.executeScript({
@@ -65,12 +68,16 @@ async function startSlots(record, mode) {
   });
   try {
     const frames = await run(showSlots, [{ id: record.id, name: record.originalFilename, mode }]);
-    return { run, frames: frames.filter((frame) => frame.result > 0) };
+    return { run, frames: frames.filter((frame) => frame.result) };
   } catch (error) {
     console.warn(error);
+    if (await chrome.permissions.contains(ALL_SITES)) {
+      throw new Error("Chrome doesn't let extensions add files to this page. Open the job form or chat in this tab first.");
+    }
     localStorage.removeItem("accessNotNow");
     await refreshAccess();
-    throw new Error("Resume Valet can't reach this page yet. Press Allow above, or click the Resume Valet toolbar icon while on the job page.");
+    scrollTo(0, 0);
+    throw new NoAccessError("Chrome blocked this because website access is off. Press Allow access, then try again.");
   }
 }
 
@@ -78,21 +85,45 @@ const closeSlots = () => globalThis.__resumeValet?.close();
 const stopChoosing = () => globalThis.__resumeValet?.stopChoosing();
 
 const attach = guard(async (record) => {
-  const { run, frames } = await startSlots(record, "click");
-  const total = frames.reduce((sum, frame) => sum + frame.result, 0);
-  if (total === 1) {
-    await run(() => { globalThis.__resumeValet.fillOnly(); }, [], frames[0].frameId);
+  let started;
+  try {
+    started = await startSlots(record, "click");
+  } catch (error) {
+    // Ask for access right here, then carry on with the same resume.
+    if (!(error instanceof NoAccessError) || !(await chrome.permissions.request(ALL_SITES))) throw error;
+    await refreshAccess();
+    started = await startSlots(record, "click");
+  }
+  const { run, frames } = started;
+  const total = frames.reduce((sum, frame) => sum + frame.result.slots, 0);
+  const only = total === 1 ? frames.find((frame) => frame.result.slots)
+    : total === 0 ? frames.find((frame) => frame.result.fallback) : null;
+  if (only) {
+    await run(() => { globalThis.__resumeValet.fillOnly(); }, [], only.frameId);
   } else if (total) {
     toast("Click the highlighted box on the page where this resume should go.");
   } else {
     await run(closeSlots);
-    toast("No PDF upload box found on this page. Open the form's resume step first, or drag the card onto its drop area.", true);
+    toast("No place for a PDF found on this page. Open the upload step first, or drag the card to where it should go.", true);
   }
+});
+
+// On Windows, folders and desktop apps take the file through a download link, which has
+// to be ready the moment a drag starts. So it is prepared when the pointer reaches a card.
+const MAX_LINK_BYTES = 1.4 * 1024 * 1024; // Chrome limits links to about 2 MB of text
+let ready = null; // { id, link }
+const prepareFile = guard(async (record) => {
+  if (ready?.id === record.id || record.size > MAX_LINK_BYTES) return;
+  const blob = await getFile(record.id);
+  if (blob) ready = { id: record.id, link: `data:application/pdf;base64,${await blobToBase64(blob)}` };
 });
 
 let dragging = null;
 function startDrag(event, record) {
-  event.dataTransfer.setData("application/x-resume-valet", "1");
+  event.dataTransfer.setData(DRAG_TYPE, "1");
+  if (ready?.id === record.id) {
+    event.dataTransfer.setData("DownloadURL", `application/pdf:${record.originalFilename}:${ready.link}`);
+  }
   event.dataTransfer.effectAllowed = "copy";
   dragging = startSlots(record, "drag");
   dragging.catch((error) => toast(error.message, true));
@@ -106,21 +137,31 @@ async function endDrag() {
 $("allow").addEventListener("click", guard(async () => {
   if (await chrome.permissions.request(ALL_SITES)) {
     hideAccessNotice();
-    toast("Ready. Drag a resume onto any upload box.");
+    toast("Ready. Drag a resume into any form or chat.");
   }
 }));
 $("not-now").addEventListener("click", () => { localStorage.setItem("accessNotNow", "yes"); hideAccessNotice(); });
 
 // ---- Recent list ----
 
+function statusPicker(record) {
+  const picker = h("select", {
+    class: `status-picker ${record.status.toLowerCase()}`, "aria-label": "Status", data: { focusKey: `status-${record.id}` },
+    onchange: guard(() => updateResume(record.id, { status: picker.value })),
+  }, ...STATUSES.map((status) => h("option", {}, status)));
+  picker.value = record.status;
+  return picker;
+}
+
 function card(record) {
   return h("article", {
     class: "card draggable", draggable: true, data: { id: record.id },
     ondragstart: (event) => startDrag(event, record), ondragend: endDrag,
+    onpointerenter: () => prepareFile(record),
   },
     h("div", { class: "card-top" },
       h("h3", { class: record.company ? "" : "empty" }, record.company || "No company yet"),
-      starButton(record)),
+      statusPicker(record), starButton(record)),
     record.role && h("p", {}, record.role),
     h("p", { class: "muted filename" }, record.originalFilename),
     timeLine(record.savedAt),
@@ -128,18 +169,27 @@ function card(record) {
     h("div", { class: "row" },
       h("button", { type: "button", class: "primary", data: { focusKey: `attach-${record.id}` }, onclick: () => attach(record) }, "Attach"),
       h("button", { type: "button", data: { focusKey: `edit-${record.id}` }, onclick: () => showDetails(record) }, "Details"),
-      h("button", { type: "button", data: { focusKey: `get-${record.id}` }, onclick: () => downloadResume(record) }, "Download"),
-      statusTag(record.status)));
+      h("button", { type: "button", data: { focusKey: `get-${record.id}` }, onclick: () => downloadResume(record) }, "Download")));
 }
 
-const refresh = guard(async () => {
-  const all = await listResumes();
-  const nodes = all.slice(0, RECENT_LIMIT).map(card);
+function renderList() {
+  const query = $("search").value.trim();
+  const found = query ? all.filter((record) => matchesSearch(record, query)) : all;
+  const nodes = found.slice(0, RECENT_LIMIT).map(card);
+  $("list-title").textContent = query ? `${found.length} found` : "Recent";
+  $("tip").hidden = !all.length;
+  $("zone").classList.toggle("small", all.length > 0);
+  if (all.length && !found.length) nodes.push(h("p", { class: "muted" }, "No resumes match. Try a company, role or a word from the job description."));
   if (!all.length) nodes.push(h("p", { class: "muted" }, "Your saved resumes will show here, newest first."));
-  if (all.length > RECENT_LIMIT) {
+  if (found.length > RECENT_LIMIT) {
     nodes.push(h("button", { type: "button", onclick: () => openLibrary() }, `See all ${all.length} in the library`));
   }
   redraw($("list"), nodes);
+}
+
+const refresh = guard(async () => {
+  all = await listResumes();
+  renderList();
   await renderReminder($("reminder"));
   if (open) {
     const latest = all.find((record) => record.id === open.id);
@@ -147,9 +197,10 @@ const refresh = guard(async () => {
   }
 });
 
+$("search").addEventListener("input", renderList);
 $("open-library").addEventListener("click", () => openLibrary());
 setupAdding({ zone: $("zone"), input: $("file"), promptBox: $("prompt") });
-keepTimesFresh(refresh);
+keepTimesFresh(renderList);
 onChange(refresh);
 refresh();
 refreshAccess();

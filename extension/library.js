@@ -1,7 +1,7 @@
 import { STATUSES, listResumes, getFile, importBackup, onChange } from "./db.js";
 import {
   h, guard, toast, redraw, timeLine, dayGroup, keepTimesFresh, setupAdding, renderReminder,
-  starButton, statusTag, lastUsed, downloadResume, smartName, exportBackup, createDetailsForm, confirmDelete,
+  matchesSearch, starButton, statusTag, lastUsed, downloadResume, smartName, exportBackup, createDetailsForm, confirmDelete,
 } from "./shared.js";
 
 const $ = (id) => document.getElementById(id);
@@ -14,12 +14,6 @@ let selected = null; // { id, form, url }
 
 const matchesFilter = (record, name) =>
   name === "All" || (name === "Starred" ? record.starred : record.status === name);
-
-function matchesSearch(record, words) {
-  const text = [record.company, record.role, record.jobDescription, record.notes, record.status, record.lastUsedOn, record.originalFilename]
-    .join("\n").toLowerCase();
-  return words.every((word) => text.includes(word));
-}
 
 function card(record) {
   const current = selected?.id === record.id;
@@ -42,8 +36,7 @@ function renderList() {
     onclick: () => { filter = name; renderList(); },
   }, `${name} ${all.filter((record) => matchesFilter(record, name)).length}`)));
 
-  const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
-  const shown = all.filter((record) => matchesFilter(record, filter) && matchesSearch(record, words));
+  const shown = all.filter((record) => matchesFilter(record, filter) && matchesSearch(record, $("search").value));
   const nodes = [];
   let group = null;
   for (const record of shown) {

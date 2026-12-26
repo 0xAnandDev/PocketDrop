@@ -4,6 +4,9 @@ import {
   getBackupState, snoozeReminder, buildBackup, markBackedUp,
 } from "./db.js";
 
+// Marks a drag as one of our cards. attach.js checks for the same name.
+export const DRAG_TYPE = "application/x-resume-valet";
+
 // Small element builder. Text is always set as text, never as HTML.
 export function h(tag, props = {}, ...children) {
   const el = document.createElement(tag);
@@ -251,7 +254,8 @@ export function setupAdding({ zone, input, promptBox }) {
   });
 
   // The whole page accepts drops, so a near miss never navigates away to the PDF.
-  const hasFiles = (event) => event.dataTransfer?.types.includes("Files");
+  // Our own cards are ignored, so dropping one back never saves a copy.
+  const hasFiles = (event) => event.dataTransfer?.types.includes("Files") && !event.dataTransfer.types.includes(DRAG_TYPE);
   let leaveTimer;
   window.addEventListener("dragover", (event) => {
     if (!hasFiles(event)) return;
@@ -273,6 +277,14 @@ export function setupAdding({ zone, input, promptBox }) {
   window.addEventListener("focus", () => {
     if (field && (document.activeElement === document.body || !document.activeElement)) field.focus();
   });
+}
+
+// ---- Search ----
+
+export function matchesSearch(record, query) {
+  const text = [record.company, record.role, record.jobDescription, record.notes, record.status, record.lastUsedOn, record.originalFilename]
+    .join("\n").toLowerCase();
+  return query.toLowerCase().split(/\s+/).filter(Boolean).every((word) => text.includes(word));
 }
 
 // ---- Star, status and the details form ----
