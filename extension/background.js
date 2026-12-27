@@ -30,7 +30,7 @@ async function handle(message, sender) {
       func: replayInPage,
       args: [{ token: message.token, point: message.point }],
     });
-    return { taken: frame?.result === true };
+    return { status: frame?.result || "none" };
   }
   if (message.type === "attached") {
     // An upload form can sit in a frame from another company, so prefer the page's own address.

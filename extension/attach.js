@@ -109,7 +109,40 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
     input.files = carrier(file).files;
     input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    return true;
+    return "added";
+  }
+
+  // Watches for a new connected element (or extraCheck turning true) after an action runs.
+  async function watchForChange(action, extraCheck) {
+    const added = new Set();
+    const observer = new MutationObserver((changes) => {
+      for (const change of changes) {
+        if (host.contains(change.target)) continue;
+        for (const node of change.addedNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE) added.add(node);
+        }
+      }
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    action();
+    let ok = false;
+    for (let i = 0; i < 15; i++) {
+      ok = [...added].some((node) => node.isConnected) || Boolean(extraCheck?.());
+      if (ok) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    observer.disconnect();
+    return ok;
+  }
+
+  // Hidden file input fallback: only claim success if the page reacts or clears the input.
+  async function putInHiddenInput(input, file) {
+    const changed = await watchForChange(() => {
+      input.files = carrier(file).files;
+      input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+    }, () => input.files.length === 0 && input.value === "");
+    return changed ? "added" : "uncertain";
   }
 
   // Away from the highlighted boxes, the page's own code has to take the file (see replayInPage).
@@ -123,26 +156,47 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
     host.append(courier);
     const reply = await chrome.runtime.sendMessage({ type: "replay", token, point });
     courier.remove();
-    if (reply?.taken) return true;
-    return onlyInput ? putInInput(onlyInput, file) : false;
+    const status = reply?.status || (reply?.taken ? "added" : "none");
+    if (status === "added") return "added";
+    if (onlyInput) {
+      const inputStatus = await putInHiddenInput(onlyInput, file);
+      if (inputStatus === "added") return "added";
+      return status === "uncertain" ? "uncertain" : inputStatus;
+    }
+    return status;
   }
 
   const refusal = (input) => `${name} is ${/^[AEFHILMNORSX8]/.test(kind) ? "an" : "a"} ${kind} file, but this upload box ${whyNot(input)}.`;
 
   async function place(put, slot) {
     stopChoosing();
-    if (slot && !slot.fits) return say(refusal(slot.input));
+    if (slot && !slot.fits) return say(refusal(slot.input), true, "error");
     let message = `Added ${name}. Check that it shows here before you send.`;
+    let tone = "ok";
     try {
-      if (await put(await loadFile())) chrome.runtime.sendMessage({ type: "attached", id });
-      else if (refusing.length) message = refusal(refusing[0]);
-      else if (boxes.length) message = "This spot doesn't take files. Drop on a highlighted box.";
-      else message = `This page didn't take ${name}. Open the chat or upload step first, then try again.`;
+      const result = await put(await loadFile());
+      const status = result === true ? "added" : result === false ? "none" : result;
+      if (status === "added") {
+        chrome.runtime.sendMessage({ type: "attached", id });
+      } else if (status === "uncertain") {
+        message = `Couldn't confirm ${name} was added. Check the page — if it isn't there, use the page's upload button.`;
+        tone = "warn";
+      } else if (refusing.length) {
+        message = refusal(refusing[0]);
+        tone = "error";
+      } else if (boxes.length) {
+        message = "This spot doesn't take files. Drop on a highlighted box.";
+        tone = "warn";
+      } else {
+        message = `This page didn't take ${name}. Open the chat or upload step first, then try again.`;
+        tone = "error";
+      }
     } catch (error) {
       console.error("PocketDrop:", error);
       message = `${name} could not be added. Reload this page and try again.`;
+      tone = "error";
     }
-    say(message);
+    say(message, true, tone);
   }
 
   // ---- What the person sees ----
@@ -150,12 +204,16 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
   function paint(el, css) { el.style.cssText = `all:initial;position:fixed;box-sizing:border-box;${css}`; return el; }
 
   let note = null;
-  function say(message, final = true) {
+  let hideTimer = null;
+  function say(message, final = true, tone = "ok") {
+    clearTimeout(hideTimer);
+    const bg = tone === "warn" ? "#8a5a00" : tone === "error" ? "#9b2c24" : "#1f3f6b";
     note ||= root.appendChild(paint(document.createElement("div"),
-      "left:50%;top:18px;transform:translateX(-50%);max-width:min(440px,90vw);padding:12px 18px;background:#1f3f6b;color:#fff;border-radius:8px;overflow-wrap:anywhere;font:14px/1.45 Segoe UI,system-ui,sans-serif;box-shadow:0 4px 18px rgb(0 0 0/35%)"));
+      `left:50%;top:18px;transform:translateX(-50%);max-width:min(440px,90vw);padding:12px 18px;background:${bg};color:#fff;border-radius:8px;overflow-wrap:anywhere;font:14px/1.45 Segoe UI,system-ui,sans-serif;box-shadow:0 4px 18px rgb(0 0 0/35%)`));
+    note.style.background = bg;
     note.setAttribute("role", "status");
     note.textContent = message;
-    if (final) setTimeout(close, 6000);
+    if (final) hideTimer = setTimeout(close, tone === "ok" ? 6000 : 8000);
   }
 
   const boxes = slots.map((slot) => {
@@ -190,6 +248,7 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
     for (const { box } of boxes) box.remove();
   }
   function close() {
+    clearTimeout(hideTimer);
     stopChoosing();
     host.remove();
   }
@@ -251,15 +310,16 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
 // Runs among the page's own scripts, and must not use anything outside this function.
 // Replays a paste or a drop with the real file. The file is watched, because many pages
 // cancel every drop just to stop Chrome opening the file: only a page that actually
-// looks inside may have taken it. Some editors look and then ignore the file, so if
-// nothing new appears on the page, the next way is tried as well.
-// Resolves to true if the page looked at the file.
+// looks inside and shows something new (after hover/focus settle) counts as "added".
+// Resolves to "added", "uncertain" (read the file, no new element confirmed), or "none".
 export async function replayInPage({ token, point }) {
   const EDITABLE = 'textarea, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
   const courier = document.querySelector(`input[data-pocketdrop="${token}"]`);
   const file = courier?.files[0];
   courier?.remove();
-  if (!file) return false;
+  if (!file) return "none";
+
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
   function watched() {
     const data = new DataTransfer();
@@ -282,34 +342,53 @@ export async function replayInPage({ token, point }) {
     return el || document.body;
   }
 
-  // The message box is the lowest text box on a chat page; search boxes sit above it.
+  // The message box is the lowest visible text box on a chat page; search boxes sit above it.
   function messageBox() {
     const visible = [...document.querySelectorAll(EDITABLE)]
       .map((el) => ({ el, at: el.getBoundingClientRect() }))
-      .filter(({ el, at }) => at.width >= 24 && at.height >= 12 && at.top < innerHeight && el.getAttribute("role") !== "searchbox");
+      .filter(({ el, at }) => at.width >= 24 && at.height >= 12 && at.top < innerHeight && at.bottom > 0 && el.getAttribute("role") !== "searchbox");
     return visible.sort((a, b) => b.at.bottom - a.at.bottom)[0]?.el;
   }
 
-  // Did the page show something new, such as a file preview, shortly after?
-  async function reacts(action, ignore) {
-    let changed = false;
+  // Did the page show a new connected element (such as a file preview) strictly after action()?
+  async function watch(action, ignore) {
+    const added = new Set();
     const observer = new MutationObserver((changes) => {
-      changed ||= changes.some((change) => !ignore?.contains(change.target) &&
-        [...change.addedNodes].some((node) => node.nodeType === Node.ELEMENT_NODE));
+      for (const change of changes) {
+        if (ignore?.contains(change.target)) continue;
+        for (const node of change.addedNodes) {
+          if (node.nodeType === Node.ELEMENT_NODE) added.add(node);
+        }
+      }
     });
     observer.observe(document.body, { childList: true, subtree: true });
-    const looked = await action();
-    for (let i = 0; looked && !changed && i < 10; i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    const looked = action();
+    let changed = false;
+    if (looked) {
+      for (let i = 0; i < 15; i++) {
+        changed = [...added].some((node) => node.isConnected && !ignore?.contains(node));
+        if (changed) break;
+        await wait(100);
+      }
+    }
     observer.disconnect();
     return { looked, done: looked && changed };
   }
 
-  function paste(el) {
-    el.focus();
+  async function paste(el) {
+    if (document.activeElement !== el) {
+      el.focus({ preventScroll: true });
+      // Let focus-driven UI changes settle before observing for the attachment.
+      await wait(50);
+    }
     const state = watched();
-    const event = new ClipboardEvent("paste", { bubbles: true, cancelable: true, composed: true, clipboardData: state.data });
-    el.dispatchEvent(event);
-    return state.read;
+    return watch(() => {
+      const event = new ClipboardEvent("paste", {
+        bubbles: true, cancelable: true, composed: true, clipboardData: state.data,
+      });
+      el.dispatchEvent(event);
+      return state.read;
+    }, el);
   }
 
   async function drop() {
@@ -321,26 +400,35 @@ export async function replayInPage({ token, point }) {
     send(target, "dragenter");
     send(target, "dragover");
     // Many chat apps only reveal their drop area once a drag has arrived.
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await wait(300);
     const spot = elementAt(point);
     if (spot !== target) send(spot, "dragenter");
     send(spot, "dragover");
-    state.read = false; // looking during the hover does not count
-    send(spot, "drop");
-    if (!state.read) send(spot, "dragleave");
-    return state.read;
+    // Let hover overlays ("Drop files here") finish rendering before observing for the attachment.
+    await wait(50);
+    const result = await watch(() => {
+      state.read = false; // looking during the hover does not count
+      send(spot, "drop");
+      return state.read;
+    });
+    if (!result.done) {
+      // Dismiss any hover overlay that stayed open.
+      if (spot.isConnected) send(spot, "dragleave");
+      if (spot !== target && target.isConnected) send(target, "dragleave");
+    }
+    return result;
   }
 
   const over = point && elementAt(point).closest(EDITABLE);
   const box = over || messageBox();
   const ways = [];
-  if (point) ways.push(() => reacts(drop));
-  if (box) ways[over ? "unshift" : "push"](() => reacts(() => paste(box), box));
+  if (point) ways.push(drop);
+  if (box) ways[over ? "unshift" : "push"](() => paste(box));
   let looked = false;
   for (const way of ways) {
     const result = await way();
-    if (result.done) return true;
+    if (result.done) return "added";
     looked ||= result.looked;
   }
-  return looked;
+  return looked ? "uncertain" : "none";
 }
