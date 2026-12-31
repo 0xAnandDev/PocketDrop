@@ -3,7 +3,7 @@ import {
   LARGE_FILE_BYTES, saveFiles, updateItem, deleteItem, getFile,
   getBackupState, snoozeReminder, buildBackup, markBackedUp,
 } from "./db.js";
-import { describe, extensionOf, formatSize } from "./types.js";
+import { describe, extensionOf, formatSize, matchInfo } from "./types.js";
 
 // Marks a drag as one of our cards. attach.js checks for the same name.
 export const DRAG_TYPE = "application/x-pocketdrop";
@@ -469,6 +469,54 @@ export function createDetailsForm(record) {
     },
     flush: () => Promise.all(Object.keys(timers).map(save)),
   };
+}
+
+// Coordinates card drags through background.js so dropping works on other tabs,
+// Chrome Split View panes, and other Chrome windows (including other virtual desktops).
+export function createCardDrag({ onNeedAccess } = {}) {
+  let originWindowId = null;
+  chrome.windows?.getCurrent().then((win) => { originWindowId = win?.id ?? null; }).catch(() => {});
+  let active = null; // { sessionId, port, startPromise }
+
+  function start(event, record) {
+    event.dataTransfer.setData(DRAG_TYPE, "1");
+    event.dataTransfer.effectAllowed = "copy";
+    const sessionId = crypto.randomUUID();
+    const port = chrome.runtime.connect({ name: "pocketdrop-drag" });
+    port.postMessage({ type: "bind", sessionId });
+    const startPromise = chrome.runtime.sendMessage({
+      type: "drag-start",
+      sessionId,
+      originWindowId,
+      record: { id: record.id, name: record.originalFilename, mime: record.mime, ...matchInfo(record) },
+    }).catch((error) => {
+      console.warn(error);
+      return { allowAllSites: false, injectedCount: 0, originError: error?.message || "" };
+    });
+    active = { sessionId, port, startPromise };
+  }
+
+  async function end(event) {
+    const missed = event.dataTransfer.dropEffect === "none";
+    const current = active;
+    active = null;
+    if (!current) return;
+    const summary = await chrome.runtime.sendMessage({ type: "drag-end", sessionId: current.sessionId }).catch(() => null);
+    current.port.disconnect();
+    if (summary?.handled || !missed) return;
+    if (summary?.allowAllSites === false && summary?.injectedCount === 0) {
+      onNeedAccess?.();
+      toast(summary.originError || "To drag files into other tabs or windows, press Allow access first.", true);
+    } else if (summary?.allowAllSites === false) {
+      toast("The page didn't get the file. To drag into other tabs or windows, press Allow access first.", true);
+    } else if (summary?.injectedCount === 0) {
+      toast(summary.originError || "Chrome doesn't let extensions add files to this page. Open the form or chat first.", true);
+    } else {
+      toast("The page didn't get the file. For a desktop folder, app, or another Chrome profile, drag the Download icon instead.", true);
+    }
+  }
+
+  return { start, end };
 }
 
 // Redraws a list while keeping keyboard focus on the same button.

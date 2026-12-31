@@ -4,7 +4,7 @@ import { showPreview } from "./preview.js";
 import {
   h, guard, toast, redraw, timeLine, dayGroup, keepTimesFresh, setupAdding, renderReminder,
   matchesSearch, matchesFilter, renderFilters, titleOf, badge, fileLine, lastUsed, pinButton,
-  downloadItem, smartName, canCopy, copyItem, exportBackup, createDetailsForm, confirmDelete,
+  downloadItem, smartName, canCopy, copyItem, exportBackup, createDetailsForm, confirmDelete, createCardDrag,
 } from "./shared.js";
 
 const $ = (id) => document.getElementById(id);
@@ -12,11 +12,17 @@ let all = [];
 let filter = "All";
 let selected = null; // { id, form, free }
 
+const cardDrag = createCardDrag();
+
 // ---- List ----
 
 function card(record) {
   const current = selected?.id === record.id;
-  return h("article", { class: `card selectable${current ? " current" : ""}`, data: { id: record.id }, onclick: () => select(record.id) },
+  return h("article", {
+    class: `card selectable draggable${current ? " current" : ""}`, draggable: true,
+    data: { id: record.id }, onclick: () => select(record.id),
+    ondragstart: (event) => cardDrag.start(event, record), ondragend: cardDrag.end,
+  },
     h("div", { class: "card-top" },
       badge(record),
       h("div", { class: "grow" },

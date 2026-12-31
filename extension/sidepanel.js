@@ -5,7 +5,7 @@ import { showSlots } from "./attach.js";
 import {
   DRAG_TYPE, h, guard, toast, redraw, timeLine, keepTimesFresh, setupAdding, renderReminder,
   matchesSearch, matchesFilter, renderFilters, titleOf, badge, fileLine, lastUsed, pinButton, iconButton,
-  downloadItem, canCopy, copyItem, createDetailsForm, confirmDelete,
+  downloadItem, canCopy, copyItem, createDetailsForm, confirmDelete, createCardDrag,
 } from "./shared.js";
 
 const RECENT_LIMIT = 30;
@@ -100,7 +100,6 @@ async function startSlots(record, mode) {
 }
 
 const closeSlots = () => globalThis.__pocketDrop?.close();
-const stopChoosing = () => globalThis.__pocketDrop?.stopChoosing();
 
 const attach = guard(async (record) => {
   let started;
@@ -151,22 +150,13 @@ function startFileDrag(event, record) {
   event.dataTransfer.effectAllowed = "copy";
 }
 
-let dragging = null;
-function startDrag(event, record) {
-  event.dataTransfer.setData(DRAG_TYPE, "1");
-  event.dataTransfer.effectAllowed = "copy";
-  dragging = startSlots(record, "drag");
-  dragging.catch((error) => toast(error.message, true));
-}
-async function endDrag(event) {
-  const missed = event.dataTransfer.dropEffect === "none";
-  const drag = await dragging?.catch(() => null);
-  dragging = null;
-  if (drag && missed) {
-    toast("The page didn't get the file. Press Attach instead, or drag the Download button for a desktop app or folder.", true);
-  }
-  await drag?.run(stopChoosing).catch(() => {}); // the page may have moved on already
-}
+const cardDrag = createCardDrag({
+  onNeedAccess: () => {
+    localStorage.removeItem("accessNotNow");
+    refreshAccess();
+    scrollTo(0, 0);
+  },
+});
 
 $("allow").addEventListener("click", guard(async () => {
   if (await chrome.permissions.request(ALL_SITES)) {
@@ -181,7 +171,7 @@ $("not-now").addEventListener("click", () => { localStorage.setItem("accessNotNo
 function card(record) {
   return h("article", {
     class: "card draggable", draggable: true, data: { id: record.id },
-    ondragstart: (event) => startDrag(event, record), ondragend: endDrag,
+    ondragstart: (event) => cardDrag.start(event, record), ondragend: cardDrag.end,
     onpointerenter: () => prepareFile(record),
   },
     h("div", { class: "card-top" },
