@@ -4,10 +4,12 @@
 // It highlights every upload slot on the page. Dropping on (or clicking) one that takes
 // this type puts the file in it, as if it had been picked in the page's own file dialog.
 // Slots that refuse the type are marked too, with the reason.
-export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
+export function showSlots({ id, name, mime, kind, exts, mimes, mode, sessionId }) {
   globalThis.__pocketDrop?.close();
 
   const MAX_LEVELS = 6;
+  const DRAG_MAX_MS = 120_000;
+  const startedAt = Date.now();
   const events = new AbortController();
   const host = document.createElement("div");
   const root = host.attachShadow({ mode: "closed" });
@@ -16,7 +18,7 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
   host.popover = "manual";
   // Anything outside an open modal dialog cannot be clicked, so go inside it.
   (document.querySelector("dialog:modal") || document.documentElement).append(host);
-  host.showPopover();
+  try { host.showPopover(); } catch {}
 
   // ---- Finding the slots ----
 
@@ -271,13 +273,21 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
   }
 
   if (mode === "drag") {
-    const own = (event) => event.isTrusted && event.dataTransfer?.types.includes("application/x-pocketdrop");
+    const own = (event) => {
+      if (Date.now() - startedAt > DRAG_MAX_MS) { close(); return false; }
+      if (!event.isTrusted || !event.dataTransfer) return false;
+      const types = [...event.dataTransfer.types];
+      if (types.includes("Files")) return false;
+      // Across separate Chrome windows on Windows, Chromium can strip custom MIME types
+      // during OLE marshaling; while this drag session is active, only our drag is live.
+      return types.includes("application/x-pocketdrop") || Boolean(sessionId);
+    };
     for (const type of ["dragenter", "dragover", "dragleave"]) {
       listen(type, (event) => {
         if (!own(event)) return;
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (type === "dragover") event.dataTransfer.dropEffect = "copy";
+        if (type !== "dragleave") event.dataTransfer.dropEffect = "copy";
         hovered = type === "dragleave" ? null : boxAt(event)?.box || null;
       });
     }
@@ -287,6 +297,7 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
       event.stopImmediatePropagation();
       const slot = boxAt(event);
       const point = { x: event.clientX, y: event.clientY };
+      if (sessionId) chrome.runtime.sendMessage({ type: "drag-handled", sessionId }).catch(() => {});
       place((file) => slot ? putInInput(slot.input, file) : handToPage(point, file), slot);
     });
   } else {
@@ -298,6 +309,7 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode }) {
   globalThis.__pocketDrop = {
     close,
     stopChoosing,
+    closeIfIdle: () => { if (!note) close(); },
     fillOnly: () => place((file) => boxes.length ? putInInput(boxes[0].input, file) : handToPage(null, file)),
   };
   return {
