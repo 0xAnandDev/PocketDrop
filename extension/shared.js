@@ -481,18 +481,46 @@ export function createCardDrag({ onNeedAccess } = {}) {
   function start(event, record) {
     event.dataTransfer.setData(DRAG_TYPE, "1");
     event.dataTransfer.effectAllowed = "copy";
+    if (!chrome.runtime?.id) {
+      active = null;
+      toast("PocketDrop was updated or restarted. Close and reopen the side panel, then try again.", true);
+      return;
+    }
     const sessionId = crypto.randomUUID();
-    const port = chrome.runtime.connect({ name: "pocketdrop-drag" });
-    port.postMessage({ type: "bind", sessionId });
-    const startPromise = chrome.runtime.sendMessage({
-      type: "drag-start",
-      sessionId,
-      originWindowId,
-      record: { id: record.id, name: record.originalFilename, mime: record.mime, ...matchInfo(record) },
-    }).catch((error) => {
+    // Port is a keep-alive / cleanup optimization; never let it abort drag-start.
+    let port = null;
+    try {
+      port = chrome.runtime.connect({ name: "pocketdrop-drag" });
+      port.postMessage({ type: "bind", sessionId });
+    } catch (error) {
       console.warn(error);
-      return { allowAllSites: false, injectedCount: 0, originError: error?.message || "" };
-    });
+      port = null;
+    }
+    let startPromise;
+    try {
+      startPromise = chrome.runtime.sendMessage({
+        type: "drag-start",
+        sessionId,
+        originWindowId,
+        record: { id: record.id, name: record.originalFilename, mime: record.mime, ...matchInfo(record) },
+      }).catch((error) => {
+        console.warn(error);
+        const invalidated = /invalidated/i.test(error?.message || "");
+        return {
+          allowAllSites: invalidated ? undefined : false,
+          injectedCount: 0,
+          originError: invalidated
+            ? "PocketDrop was updated or restarted. Close and reopen the side panel, then try again."
+            : (error?.message || ""),
+        };
+      });
+    } catch (error) {
+      console.warn(error);
+      startPromise = Promise.resolve({
+        injectedCount: 0,
+        originError: "PocketDrop was updated or restarted. Close and reopen the side panel, then try again.",
+      });
+    }
     active = { sessionId, port, startPromise };
   }
 
@@ -501,16 +529,28 @@ export function createCardDrag({ onNeedAccess } = {}) {
     const current = active;
     active = null;
     if (!current) return;
-    const summary = await chrome.runtime.sendMessage({ type: "drag-end", sessionId: current.sessionId }).catch(() => null);
-    current.port.disconnect();
-    if (summary?.handled || !missed) return;
-    if (summary?.allowAllSites === false && summary?.injectedCount === 0) {
+    const endSummary = await chrome.runtime.sendMessage({ type: "drag-end", sessionId: current.sessionId }).catch(() => null);
+    try { current.port?.disconnect(); } catch {}
+    // If drag-end arrived before drag-start finished, merge startPromise so permission/injection info isn't lost.
+    const summary = endSummary?.known ? endSummary : { ...(await current.startPromise), ...endSummary };
+    if (summary?.handled) return;
+    // Always warn when zero tabs could be injected — contenteditable chat boxes set dropEffect to
+    // "copy"/"move" even for an empty drag, which otherwise hides the failure completely.
+    if (summary?.injectedCount === 0) {
+      if (summary.allowAllSites === false) onNeedAccess?.();
+      toast(
+        summary.originError ||
+          (summary.allowAllSites === false
+            ? "To drag files into websites (and keep access after restarts), press Allow access first."
+            : "Chrome doesn't let extensions add files to this page. Open the form or chat first."),
+        true,
+      );
+      return;
+    }
+    if (!missed) return;
+    if (summary?.allowAllSites === false) {
       onNeedAccess?.();
-      toast(summary.originError || "To drag files into other tabs or windows, press Allow access first.", true);
-    } else if (summary?.allowAllSites === false) {
       toast("The page didn't get the file. To drag into other tabs or windows, press Allow access first.", true);
-    } else if (summary?.injectedCount === 0) {
-      toast(summary.originError || "Chrome doesn't let extensions add files to this page. Open the form or chat first.", true);
     } else {
       toast("The page didn't get the file. For a desktop folder, app, or another Chrome profile, drag the Download icon instead.", true);
     }

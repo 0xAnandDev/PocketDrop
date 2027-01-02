@@ -69,30 +69,45 @@ const hideAccessNotice = () => { $("access").hidden = true; };
 
 async function refreshAccess() {
   const allowed = await chrome.permissions.contains(ALL_SITES);
-  $("access").hidden = allowed || localStorage.getItem("accessNotNow") === "yes";
+  $("access").hidden = allowed || sessionStorage.getItem("accessNotNow") === "yes";
 }
 
 class NoAccessError extends Error {}
 class PageError extends Error {}
 
+const isRestrictedError = (error) => /cannot access|missing host permission|chrome:\/\/|extensions gallery/i.test(error?.message || "");
+
 async function startSlots(record, mode) {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  if (!tab?.id) throw new Error("Open the form or chat in this tab first.");
   const run = (func, args = [], frameId) => chrome.scripting.executeScript({
     target: frameId === undefined ? { tabId: tab.id, allFrames: true } : { tabId: tab.id, frameIds: [frameId] },
     func, args, injectImmediately: true,
   });
+  const runMain = (func, args = []) => chrome.scripting.executeScript({
+    target: { tabId: tab.id }, func, args, injectImmediately: true,
+  });
   try {
-    const frames = await run(showSlots, [{ id: record.id, name: record.originalFilename, mime: record.mime, ...matchInfo(record), mode }]);
+    const args = [{ id: record.id, name: record.originalFilename, mime: record.mime, ...matchInfo(record), mode }];
+    let frames;
+    let runner = run;
+    try {
+      frames = await run(showSlots, args);
+    } catch (error) {
+      if (isRestrictedError(error)) throw error;
+      frames = await runMain(showSlots, args);
+      runner = (func, a = []) => runMain(func, a);
+    }
     // A crash inside the page comes back as an empty result, not as an error.
     if (!frames.find((frame) => frame.frameId === 0)?.result) throw new PageError("PocketDrop hit a problem on this page. Use Download for now, and report which site it was.");
-    return { run, frames: frames.filter((frame) => frame.result) };
+    return { run: runner, frames: frames.filter((frame) => frame.result) };
   } catch (error) {
     if (error instanceof PageError) throw error;
     console.warn(error);
     if (await chrome.permissions.contains(ALL_SITES)) {
       throw new Error("Chrome doesn't let extensions add files to this page. Open the form or chat in this tab first.");
     }
-    localStorage.removeItem("accessNotNow");
+    sessionStorage.removeItem("accessNotNow");
     await refreshAccess();
     scrollTo(0, 0);
     throw new NoAccessError("Chrome blocked this because website access is off. Press Allow access, then try again.");
@@ -152,7 +167,7 @@ function startFileDrag(event, record) {
 
 const cardDrag = createCardDrag({
   onNeedAccess: () => {
-    localStorage.removeItem("accessNotNow");
+    sessionStorage.removeItem("accessNotNow");
     refreshAccess();
     scrollTo(0, 0);
   },
@@ -164,7 +179,9 @@ $("allow").addEventListener("click", guard(async () => {
     toast("Ready. Drag a file into any form or chat.");
   }
 }));
-$("not-now").addEventListener("click", () => { localStorage.setItem("accessNotNow", "yes"); hideAccessNotice(); });
+$("not-now").addEventListener("click", () => { sessionStorage.setItem("accessNotNow", "yes"); hideAccessNotice(); });
+chrome.permissions.onAdded?.addListener(refreshAccess);
+chrome.permissions.onRemoved?.addListener(refreshAccess);
 
 // ---- List ----
 
