@@ -71,10 +71,20 @@ function openDb() {
 }
 
 // Runs work(tx, setResult) and resolves only once the transaction has committed.
-async function transact(stores, mode, work) {
+// Retries once if Chrome closed the cached connection (for example after sleep/wake).
+async function transact(stores, mode, work, retried = false) {
   const db = await openDb();
+  let tx;
+  try {
+    tx = db.transaction(stores, mode, { durability: "strict" });
+  } catch (error) {
+    if (!retried && error?.name === "InvalidStateError") {
+      dbPromise = null;
+      return transact(stores, mode, work, true);
+    }
+    throw error;
+  }
   return new Promise((resolve, reject) => {
-    const tx = db.transaction(stores, mode, { durability: "strict" });
     let result;
     tx.oncomplete = () => resolve(result);
     tx.onabort = () => reject(tx.error || new Error("The change could not be saved."));
