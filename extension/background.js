@@ -16,6 +16,7 @@ chrome.action.onClicked.addListener((tab) => {
 const PART_BYTES = 6 * 1024 * 1024; // well under Chrome's 64 MB limit for one message
 const ALL_SITES = { origins: ["*://*/*"] };
 const closeIfIdle = () => globalThis.__pocketDrop?.closeIfIdle();
+const isRestrictedError = (error) => /cannot access|missing host permission|chrome:\/\/|extensions gallery/i.test(error?.message || "");
 
 // ---- Cross-tab / cross-window drag session ----
 // Tracks one active card drag so it works when switching tabs, Chrome Split View panes,
@@ -35,16 +36,40 @@ async function withSplitSiblings(tabs) {
   if (typeof none !== "number") return tabs;
   const splitIds = new Set(tabs.map((tab) => tab.splitViewId).filter((id) => typeof id === "number" && id !== none));
   if (!splitIds.size) return tabs;
-  const all = await chrome.tabs.query({});
-  const seen = new Set(tabs.map((tab) => tab.id));
-  const result = [...tabs];
-  for (const tab of all) {
-    if (!seen.has(tab.id) && splitIds.has(tab.splitViewId)) {
-      seen.add(tab.id);
-      result.push(tab);
+  try {
+    const all = await chrome.tabs.query({});
+    const seen = new Set(tabs.map((tab) => tab.id));
+    const result = [...tabs];
+    for (const tab of all) {
+      if (!seen.has(tab.id) && splitIds.has(tab.splitViewId)) {
+        seen.add(tab.id);
+        result.push(tab);
+      }
     }
+    return result;
+  } catch {
+    return tabs;
   }
-  return result;
+}
+
+async function runShowSlots(tabId, args) {
+  try {
+    return await chrome.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: showSlots,
+      args,
+      injectImmediately: true,
+    });
+  } catch (error) {
+    if (isRestrictedError(error)) throw error;
+    // A single restricted or broken subframe should not block injecting the main page.
+    return chrome.scripting.executeScript({
+      target: { tabId },
+      func: showSlots,
+      args,
+      injectImmediately: true,
+    });
+  }
 }
 
 async function injectDragIntoTab(drag, tabId) {
@@ -52,12 +77,7 @@ async function injectDragIntoTab(drag, tabId) {
   if (drag.injectedTabs.has(tabId) || drag.pendingTabs.has(tabId)) return;
   drag.pendingTabs.add(tabId);
   try {
-    const frames = await chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      func: showSlots,
-      args: [{ ...drag.record, mode: "drag", sessionId: drag.id }],
-      injectImmediately: true,
-    });
+    const frames = await runShowSlots(tabId, [{ ...drag.record, mode: "drag", sessionId: drag.id }]);
     if (drag.settled || activeDrag !== drag) {
       await chrome.scripting.executeScript({
         target: { tabId, allFrames: true },
@@ -103,12 +123,20 @@ async function startDragSession({ sessionId, record, originWindowId }, sender) {
   const allowAllSites = await chrome.permissions.contains(ALL_SITES);
   let originTabId = sender.tab?.id ?? null;
   if (originTabId === null && originWindowId !== undefined && originWindowId !== null) {
-    const [tab] = await chrome.tabs.query({ active: true, windowId: originWindowId });
-    originTabId = tab?.id ?? null;
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, windowId: originWindowId });
+      originTabId = tab?.id ?? null;
+    } catch {
+      originTabId = null;
+    }
   }
   if (originTabId === null) {
-    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-    originTabId = tab?.id ?? null;
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+      originTabId = tab?.id ?? null;
+    } catch {
+      originTabId = null;
+    }
   }
 
   const drag = {
@@ -215,7 +243,7 @@ async function handle(message, sender) {
     return { ok: true };
   }
   if (message.type === "drag-end") {
-    remember(endedSessions, message.sessionId);
+    if (message.sessionId) remember(endedSessions, message.sessionId);
     const drag = activeDrag?.id === message.sessionId ? activeDrag : null;
     if (!drag) return { handled: handledSessions.has(message.sessionId), known: handledSessions.has(message.sessionId) };
     drag.settled = true;

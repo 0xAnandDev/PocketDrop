@@ -5,7 +5,7 @@
 // this type puts the file in it, as if it had been picked in the page's own file dialog.
 // Slots that refuse the type are marked too, with the reason.
 export function showSlots({ id, name, mime, kind, exts, mimes, mode, sessionId }) {
-  globalThis.__pocketDrop?.close();
+  try { globalThis.__pocketDrop?.close(); } catch {}
 
   const MAX_LEVELS = 6;
   const DRAG_MAX_MS = 120_000;
@@ -27,7 +27,10 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode, sessionId }
     for (const el of scope.querySelectorAll("*")) {
       if (el.localName === "input" && el.type === "file") found.push(el);
       // Chrome throws here for anything but HTML elements, such as SVG icons.
-      const shadow = el instanceof HTMLElement ? chrome.dom.openOrClosedShadowRoot(el) : null;
+      let shadow = null;
+      if (el instanceof HTMLElement && chrome.dom?.openOrClosedShadowRoot) {
+        try { shadow = chrome.dom.openOrClosedShadowRoot(el); } catch {}
+      }
       if (shadow) found.push(...fileInputs(shadow));
     }
     return found;
@@ -179,7 +182,7 @@ export function showSlots({ id, name, mime, kind, exts, mimes, mode, sessionId }
       const result = await put(await loadFile());
       const status = result === true ? "added" : result === false ? "none" : result;
       if (status === "added") {
-        chrome.runtime.sendMessage({ type: "attached", id });
+        chrome.runtime.sendMessage({ type: "attached", id }).catch(() => {});
       } else if (status === "uncertain") {
         message = `Couldn't confirm ${name} was added. Check the page — if it isn't there, use the page's upload button.`;
         tone = "warn";
